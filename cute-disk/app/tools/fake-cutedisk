@@ -1,0 +1,70 @@
+#!/bin/bash
+# A stand-in for the bundled `cutedisk` CLI (docs/control-api.md) for testing the menu-bar app.
+# Point the app at it with CUTEDISK_BIN=tools/fake-cutedisk; it uses the same CUTEDISK_CONFIG and
+# CUTEDISK_SOCKET the app was given. Every call is logged (flag names only, never values) to
+# $FAKE_CUTEDISK_LOG if set.
+#
+#   is-setup   exit 0 if CUTEDISK_CONFIG has a DISK_ID, else 1
+#   setup / restore --app-id N --app-hash H --bot-token T --chat-id ID --password-stdin
+#              checks the flags, reads the password from stdin (refuses one passed as an argument),
+#              sleeps 2 s, writes CUTEDISK_CONFIG. Test hooks: --chat-id -1 fails like a bot that
+#              can't post; `restore` with password "wrong-password" fails with "wrong password".
+#   unmount    stops tools/fakedaemon.py (POST /_fake/stop)
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+CONFIG="${CUTEDISK_CONFIG:?set CUTEDISK_CONFIG}"
+LOG="${FAKE_CUTEDISK_LOG:-/dev/null}"
+cmd="${1:-}"; shift || true
+
+log() { echo "$(date +%H:%M:%S) $*" >> "$LOG"; }
+fail() { log "  -> error: $*"; echo "error: $*" >&2; exit 1; }
+
+case "$cmd" in
+is-setup)
+    if grep -q '^DISK_ID=' "$CONFIG" 2>/dev/null; then log "is-setup -> 0"; exit 0; fi
+    log "is-setup -> 1"; exit 1 ;;
+setup|restore)
+    args=("$@")
+    log "$cmd flags: $(printf '%s\n' "$@" | grep '^--' | tr '\n' ' ')"
+    app_id= app_hash= bot= chat= stdin_flag=
+    while (($#)); do
+        case "$1" in
+            --app-id) app_id="${2:-}"; shift 2 ;;
+            --app-hash) app_hash="${2:-}"; shift 2 ;;
+            --bot-token) bot="${2:-}"; shift 2 ;;
+            --chat-id) chat="${2:-}"; shift 2 ;;
+            --password-stdin) stdin_flag=1; shift ;;
+            *) fail "unknown flag $1" ;;
+        esac
+    done
+    [[ -n "$stdin_flag" ]] || fail "--password-stdin is required"
+    [[ -n "$app_id" && -n "$app_hash" && -n "$bot" && -n "$chat" ]] || fail "missing a Telegram setting"
+    IFS= read -r pw || [[ -n "$pw" ]] || fail "no password on stdin"
+    [[ -n "$pw" ]] || fail "empty password on stdin"
+    for a in "${args[@]}"; do [[ "$a" == "$pw" ]] && fail "password was passed on the command line"; done
+    log "  password arrived on stdin (${#pw} chars, sha256 $(printf %s "$pw" | shasum -a 256 | cut -c1-12))"
+    sleep 2
+    [[ "$chat" == "-1" ]] && fail "the bot can't post in channel -1 (is it an admin?)"
+    [[ "$cmd" == restore && "$pw" == "wrong-password" ]] && fail "wrong password"
+    mkdir -p "$(dirname "$CONFIG")"
+    umask 077
+    {
+        echo "# Cute Disk settings. Contains secrets: keep private."
+        echo "CACHE_MAX_GB=20"
+        echo "DISK_ID=$(openssl rand -hex 8)"
+        echo "MOUNTPOINT=$HOME/Cute Disk"
+        echo "TG_APP_HASH=$app_hash"
+        echo "TG_APP_ID=$app_id"
+        echo "TG_BOT_TOKEN=$bot"
+        echo "TG_CHAT_ID=$chat"
+        echo "THREADS=8"
+    } > "$CONFIG"
+    log "  -> ok, wrote $CONFIG"
+    exit 0 ;;
+unmount)
+    log "unmount"
+    python3 "$HERE/fakedaemon.py" set stop >/dev/null 2>&1 || fail "Cute Disk isn't running"
+    exit 0 ;;
+*)
+    fail "fake cutedisk: unsupported command '$cmd'" ;;
+esac

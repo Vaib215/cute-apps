@@ -1,0 +1,5 @@
+.env
+*.session
+/cutedisk
+/spike/**/spike
+/spike/**/*.log
