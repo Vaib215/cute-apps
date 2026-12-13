@@ -102,8 +102,11 @@ enum ControlClient {
         let head = String(decoding: resp[..<sep.lowerBound], as: UTF8.self).lowercased()
         let body = resp[sep.upperBound...]
         if head.contains("transfer-encoding: chunked") { return dechunk(Data(body)) }
-        if let r = head.range(of: "content-length:") {
-            let n = Int(head[r.upperBound...].prefix { $0 != "\r" }.trimmingCharacters(in: .whitespaces)) ?? 0
+        // Parse header lines explicitly: in Swift "\r\n" is ONE Character, so scanning for "\r"
+        // runs past the line end when Content-Length isn't the last header (Go puts
+        // "Connection: close" after it), which made every real reply look empty.
+        if let line = head.components(separatedBy: "\r\n").first(where: { $0.hasPrefix("content-length:") }),
+           let n = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) {
             return body.count >= n ? Data(body.prefix(n)) : nil
         }
         return eof ? Data(body) : nil

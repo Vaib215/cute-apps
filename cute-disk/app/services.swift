@@ -60,12 +60,17 @@ final class LoginService {
         UserDefaults.standard.set(LoginService.engineFingerprint, forKey: "registeredEngine")
     }
 
-    /// Identifies the bundled engine build (size + modification time).
+    /// Identifies this build of the app + engine (size + modification time of both binaries).
+    /// Any rebuild or update re-signs the bundle, which launchd notices even when the engine
+    /// itself is byte-identical, so the app's own executable is part of the fingerprint.
     static var engineFingerprint: String {
-        let a = try? FileManager.default.attributesOfItem(atPath: Paths.cutedisk)
-        let size = (a?[.size] as? NSNumber)?.int64Value ?? 0
-        let mtime = (a?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        return "\(size)-\(Int64(mtime))"
+        func stamp(_ path: String?) -> String {
+            guard let path, let a = try? FileManager.default.attributesOfItem(atPath: path) else { return "0" }
+            let size = (a[.size] as? NSNumber)?.int64Value ?? 0
+            let mtime = (a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            return "\(size)-\(Int64(mtime))"
+        }
+        return stamp(Paths.cutedisk) + "/" + stamp(Bundle.main.executableURL?.path)
     }
 
     /// Call at launch: if the engine changed since it was registered, register it again.
