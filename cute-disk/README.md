@@ -62,7 +62,14 @@ Speed is whatever your internet allows: in testing it used about 90 % of the con
 
 ## Setup
 
-You need a free Telegram account. In Telegram:
+**Easiest:** give your AI coding agent (Claude Code, Codex, Cursor, …) this prompt and it will guide
+you through everything:
+
+> Set up Cute Disk on my Mac by following
+> https://github.com/Vaib215/cute-apps/blob/main/cute-disk/AGENT-SETUP.md. Guide me through the parts
+> only I can do.
+
+**By hand:** you need a free Telegram account. In Telegram:
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) (`/newbot`) and copy its token.
 2. Create a **private channel**, add the bot as an **admin** that can post, edit and delete messages,
