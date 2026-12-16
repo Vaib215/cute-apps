@@ -315,9 +315,17 @@ func cmdServe(p Paths) error {
 	log.Info("starting", "version", version, "mountpoint", cfg.Mountpoint)
 
 	master, err := loadMaster(p, cfg.DiskID)
+	if errors.Is(err, crypt.ErrKeychainDenied) {
+		// Exit 0 so launchd (KeepAlive: restart only on failure) doesn't relaunch us into the
+		// same prompt again and again. The app sees the marker and offers "Start Disk".
+		_ = os.WriteFile(p.keychainMarker(), []byte(time.Now().Format(time.RFC3339)+"\n"), 0o600)
+		log.Warn("Keychain access not allowed; stopping until Start Disk is clicked", "err", err)
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("loading the key from the Keychain: %w", err)
 	}
+	_ = os.Remove(p.keychainMarker())
 	keys, err := crypt.FromMaster(master)
 	if err != nil {
 		return err
@@ -431,6 +439,20 @@ func cmdServe(p Paths) error {
 		}
 	}
 	log.Info("mounted", "mountpoint", cfg.Mountpoint, "port", addr.Port)
+
+	// Track batch progress every second, so the baseline is right even between polls.
+	go func() {
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				batch.update(remainingBytes(v.Status(), live), live.up.total.Load())
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
 
 	// Daily clean-up of space held by deleted/overwritten files.
 	go func() {
@@ -565,10 +587,60 @@ type statusJSON struct {
 	LastError       string     `json:"last_error"`
 	ErrorAt         *time.Time `json:"error_at"`  // when last_error first appeared
 	Throttled       bool       `json:"throttled"` // copies are slowed to upload speed
+	BatchDoneBytes  int64      `json:"batch_done_bytes"`
+	BatchTotalBytes int64      `json:"batch_total_bytes"` // 0 when nothing is waiting
+	EtaSeconds      *int64     `json:"eta_seconds"`       // null when unknown
 }
 
 // cacheMaxInUse is the effective cache limit chosen at start (for status).
 var cacheMaxInUse atomic.Int64
+
+// batchTracker turns "bytes still waiting" into progress for the current batch: a
+// batch starts when something is waiting and ends when nothing is. done counts bytes
+// sent since the batch began; remaining excludes the part of the in-flight pack that
+// is already sent, so done+remaining stays steady and the bar doesn't jump back.
+type batchTracker struct {
+	mu     sync.Mutex
+	active bool
+	up0    int64
+	total  int64
+	start  time.Time
+}
+
+// update returns bytes done and the batch total, plus the batch's average upload speed
+// (0 until it has run a few seconds), which gives a steadier time-left than the
+// 10-second rate that dips between packs.
+func (b *batchTracker) update(remaining, upTotal int64) (done, total, avgBps int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if remaining <= 0 {
+		b.active = false
+		return 0, 0, 0
+	}
+	if !b.active {
+		b.active, b.up0, b.total, b.start = true, upTotal, 0, time.Now()
+	}
+	done = upTotal - b.up0
+	if t := done + remaining; t > b.total {
+		b.total = t
+	}
+	if el := time.Since(b.start); el >= 5*time.Second && done > 0 {
+		avgBps = int64(float64(done) / el.Seconds())
+	}
+	return min(done, b.total), b.total, avgBps
+}
+
+var batch batchTracker
+
+// pendingBytes is data not yet safely uploaded. The pack being uploaded is built from
+// blocks that stay dirty until it's committed, so UploadingBytes is (about) a subset of
+// DirtyBytes: take the larger, never the sum.
+func pendingBytes(s vfs.Status) int64 { return max(s.DirtyBytes, s.UploadingBytes) }
+
+// remainingBytes is what still has to be sent for the current batch.
+func remainingBytes(s vfs.Status, live *liveRemote) int64 {
+	return max(0, pendingBytes(s)-live.inflight.Load())
+}
 
 // errClock remembers when the current error message first appeared.
 var errClock struct {
@@ -612,7 +684,16 @@ func buildStatus(v *vfs.FS, live *liveRemote, cfg Config) statusJSON {
 		t := s.LastSnapshot
 		st.LastSnapshot = &t
 	}
-	pending := s.DirtyBytes+s.UploadingBytes > 0
+	pending := pendingBytes(s) > 0
+	remaining := remainingBytes(s, live)
+	var avg int64
+	st.BatchDoneBytes, st.BatchTotalBytes, avg = batch.update(remaining, live.up.total.Load())
+	// Time left only once the batch has a few seconds of history (avg > 0): a guess from
+	// the first second's trickle can read "41 hours".
+	if r := avg; r > 0 && remaining > 0 {
+		eta := (remaining + r - 1) / r
+		st.EtaSeconds = &eta
+	}
 	st.ErrorAt = errorSince(st.LastError)
 	recentErr := st.ErrorAt != nil && time.Since(*st.ErrorAt) < 10*time.Minute
 	switch {
@@ -655,8 +736,15 @@ func printStatus(st statusJSON) {
 	}
 	fmt.Printf("  Disk:      %s (%s)\n", st.Mountpoint, mounted)
 	fmt.Printf("  Used:      %s\n", human(st.UsedBytes))
-	if st.DirtyBytes+st.UploadingBytes > 0 {
-		fmt.Printf("  Waiting:   %s to upload\n", human(st.DirtyBytes+st.UploadingBytes))
+	if w := max(st.DirtyBytes, st.UploadingBytes); w > 0 {
+		fmt.Printf("  Waiting:   %s to upload\n", human(w))
+	}
+	if st.BatchTotalBytes > 0 {
+		line := fmt.Sprintf("  Progress:  %d%%", st.BatchDoneBytes*100/st.BatchTotalBytes)
+		if st.EtaSeconds != nil {
+			line += " · about " + (time.Duration(*st.EtaSeconds) * time.Second).String() + " left"
+		}
+		fmt.Println(line)
 	}
 	if st.Throttled {
 		fmt.Println("  Note:      copies are slowed down until uploads catch up")

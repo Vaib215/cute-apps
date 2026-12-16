@@ -39,12 +39,15 @@ response is JSON. Non-200 → `{"error": "message"}`. Connection refused / socke
   "last_snapshot": "2026-12-13T02:10:05+05:30", // RFC 3339 or null
   "last_error": "",             // "" when healthy; human-readable otherwise
   "error_at": null,             // RFC 3339: when last_error first appeared, or null
-  "throttled": false            // true while copies are slowed to upload speed
+  "throttled": false,           // true while copies are slowed to upload speed
+  "batch_done_bytes": 0,        // progress of the current upload batch (starts when something
+  "batch_total_bytes": 0,       //   is waiting, ends when nothing is); total 0 = no batch
+  "eta_seconds": null           // time left from the batch's average speed, or null
 }
 ```
 
 `state` rules: `error` if `last_error` appeared within the last 10 minutes (`error_at`); `paused` if paused; `uploading`
-if `dirty_bytes + uploading_bytes > 0`; `offline` if Telegram is unreachable; else `synced`.
+if `max(dirty_bytes, uploading_bytes) > 0` (the pack being uploaded is built from still-dirty blocks, so never add them); `offline` if Telegram is unreachable; else `synced`.
 
 ## CLI the app may call (binary bundled at `Cute Disk.app/Contents/Resources/cutedisk`)
 

@@ -93,7 +93,8 @@ final class StatusController: NSObject, NSMenuDelegate {
         } else if let sub {
             lines.append(sub)
         }
-        headerView.show(headline, lines, problem: state == "error" || (model.actionError != nil && running))
+        let progress = running && state == "uploading" ? s?.progress : nil
+        headerView.show(headline, lines, problem: state == "error" || (model.actionError != nil && running), progress: progress)
 
         approval.isHidden = LoginService.daemon.state != .needsApproval
         openItem.isHidden = model.setup == .notSetUp
@@ -123,15 +124,26 @@ final class StatusController: NSObject, NSMenuDelegate {
                 if LoginService.daemon.state == .needsApproval {
                     return ("Waiting for approval", "Allow Cute Disk in System Settings → Login Items.")
                 }
+                if model.actionError == nil, FileManager.default.fileExists(atPath: Paths.keychainMarker) {
+                    return ("Cute Disk needs Keychain permission",
+                            "Click Start Disk, then Always Allow (it asks for your Mac password). macOS asks once after each update.")
+                }
                 return ("Cute Disk isn't running", model.actionError ?? "Files you haven't uploaded are safe on this Mac.")
             }
         }
         switch s.state ?? "" {
         case "synced": return ("All synced", nil)
         case "uploading":
-            var h = "Uploading \(Fmt.bytes(s.pendingBytes))"
-            if let r = s.uploadRateBps, r > 0 { h += " · \(Fmt.rate(r))" }
-            return (h, nil)
+            guard let p = s.progress, let total = s.batchTotalBytes else {
+                var h = "Uploading \(Fmt.bytes(s.pendingBytes))"
+                if let r = s.uploadRateBps, r > 0 { h += " · \(Fmt.rate(r))" }
+                return (h, nil)
+            }
+            let left = max(0, total - (s.batchDoneBytes ?? 0))
+            var sub = "\(Fmt.bytes(left)) of \(Fmt.bytes(total)) left"
+            if let r = s.uploadRateBps, r > 0 { sub += " · \(Fmt.rate(r))" }
+            if let eta = s.etaSeconds { sub += " · \(Fmt.timeLeft(eta))" }
+            return ("Uploading · \(Int(p * 100))%", sub)
         case "paused":
             return ("Paused", s.pendingBytes > 0 ? "\(Fmt.bytes(s.pendingBytes)) waiting to upload" : nil)
         case "offline":
@@ -190,6 +202,7 @@ final class StatusController: NSObject, NSMenuDelegate {
 final class HeaderView: NSView {
     private let title = NSTextField(wrappingLabelWithString: "")
     private let detail = NSTextField(wrappingLabelWithString: "")
+    private let bar = NSProgressIndicator()
     private let width: CGFloat = 300
 
     init() {
@@ -202,17 +215,26 @@ final class HeaderView: NSView {
             l.isSelectable = false
             addSubview(l)
         }
+        bar.style = .bar
+        bar.isIndeterminate = false
+        bar.minValue = 0
+        bar.maxValue = 1
+        bar.controlSize = .small
+        bar.isHidden = true
+        addSubview(bar)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func show(_ headline: String, _ lines: [String], problem: Bool) {
+    func show(_ headline: String, _ lines: [String], problem: Bool, progress: Double? = nil) {
         title.stringValue = headline
         title.textColor = problem ? .systemRed : .labelColor
         detail.stringValue = lines.joined(separator: "\n")
         detail.isHidden = lines.isEmpty
+        bar.isHidden = progress == nil
+        if let progress { bar.doubleValue = progress }
         setAccessibilityLabel(([headline] + lines).joined(separator: ". "))
         layoutLabels()
     }
@@ -221,9 +243,11 @@ final class HeaderView: NSView {
         let inner = width - 28
         let t = title.sizeThatFits(NSSize(width: inner, height: .greatestFiniteMagnitude))
         let d = detail.isHidden ? .zero : detail.sizeThatFits(NSSize(width: inner, height: .greatestFiniteMagnitude))
-        let h = 6 + t.height + (detail.isHidden ? 0 : 2 + d.height) + 6
+        let barH: CGFloat = bar.isHidden ? 0 : 12
+        let h = 6 + t.height + barH + (detail.isHidden ? 0 : 2 + d.height) + 6
         setFrameSize(NSSize(width: width, height: h))
         title.frame = NSRect(x: 14, y: h - 6 - t.height, width: inner, height: t.height)
+        bar.frame = NSRect(x: 14, y: h - 6 - t.height - barH + 1, width: inner, height: 10)
         detail.frame = NSRect(x: 14, y: 6, width: inner, height: d.height)
     }
 }

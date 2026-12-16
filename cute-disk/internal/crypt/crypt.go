@@ -28,7 +28,13 @@ import (
 var (
 	ErrBadPassword = errors.New("crypt: wrong password")
 	ErrNoKey       = errors.New("crypt: no key in keychain")
+	// ErrKeychainDenied: the person cancelled or denied macOS's "wants to access key"
+	// prompt (or it couldn't be shown). Asking again right away would just nag.
+	ErrKeychainDenied = errors.New("crypt: Keychain access was not allowed")
 )
+
+// errSecUserCanceled (-128) isn't among go-keychain's named errors.
+const errSecUserCanceled = keychain.Error(-128)
 
 const (
 	KeySize  = 32
@@ -260,6 +266,9 @@ func LoadFromKeychain(account string) ([]byte, error) {
 	if err != nil {
 		if errors.Is(err, keychain.ErrorItemNotFound) {
 			return nil, ErrNoKey
+		}
+		if errors.Is(err, errSecUserCanceled) || errors.Is(err, keychain.ErrorAuthFailed) || errors.Is(err, keychain.ErrorInteractionNotAllowed) {
+			return nil, fmt.Errorf("%w (%v)", ErrKeychainDenied, err)
 		}
 		return nil, fmt.Errorf("crypt: keychain load: %w", err)
 	}

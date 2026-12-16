@@ -27,6 +27,7 @@ type liveRemote struct {
 	resume chan struct{} // closed on resume
 
 	up, down   rateMeter
+	inflight   atomic.Int64 // bytes already sent of Puts still in progress
 	lastNetErr atomic.Int64 // unix nanos of the last network failure
 }
 
@@ -116,13 +117,19 @@ func (l *liveRemote) recentNetErr() bool {
 }
 
 type countingReader struct {
-	r io.Reader
-	m *rateMeter
+	r        io.Reader
+	m        *rateMeter
+	inflight *atomic.Int64
+	sent     *atomic.Int64
 }
 
 func (c countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.m.add(n)
+	if n > 0 {
+		c.inflight.Add(int64(n))
+		c.sent.Add(int64(n))
+	}
 	return n, err
 }
 
@@ -134,7 +141,9 @@ func (l *liveRemote) Put(ctx context.Context, name string, r io.Reader, size int
 	if err != nil {
 		return "", err
 	}
-	ref, err := in.Put(ctx, name, countingReader{r, &l.up}, size)
+	var sent atomic.Int64
+	defer func() { l.inflight.Add(-sent.Load()) }()
+	ref, err := in.Put(ctx, name, countingReader{r, &l.up, &l.inflight, &sent}, size)
 	return ref, l.noteErr(err)
 }
 
@@ -180,6 +189,7 @@ func (l *liveRemote) Pinned(ctx context.Context) (remote.Ref, error) {
 
 // rateMeter is a smoothed bytes/second counter over 1-second buckets (~10 s window).
 type rateMeter struct {
+	total   atomic.Int64 // all bytes ever counted
 	mu      sync.Mutex
 	buckets [10]int64
 	stamp   [10]int64 // unix second of each bucket
@@ -189,6 +199,7 @@ func (m *rateMeter) add(n int) {
 	if n <= 0 {
 		return
 	}
+	m.total.Add(int64(n))
 	now := time.Now().Unix()
 	i := now % 10
 	m.mu.Lock()

@@ -16,7 +16,7 @@ import (
 
 const (
 	appName    = "Cute Disk"
-	agentLabel = "com.vaib215.cutedisk.daemon" // registered by Cute Disk.app via SMAppService
+	agentLabel = "com.vaib215.cutedisk.engine" // ~/Library/LaunchAgents plist written by Cute Disk.app
 )
 
 // Paths used by the daemon. Dirty (not yet uploaded) data lives under DataDir, which
@@ -65,6 +65,9 @@ func (p Paths) controlSocket() string {
 	sum := sha256.Sum256([]byte(p.Socket))
 	return filepath.Join(os.TempDir(), "cutedisk-"+hex.EncodeToString(sum[:6])+".sock")
 }
+
+// keychainMarker exists while the engine is stopped because Keychain access was denied.
+func (p Paths) keychainMarker() string { return filepath.Join(p.DataDir, "needs-keychain") }
 
 func (p Paths) wrappedKey() string { return filepath.Join(p.DataDir, "master.wrapped") }
 func (p Paths) portFile() string   { return filepath.Join(p.DataDir, "nfs.port") }

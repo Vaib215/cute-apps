@@ -18,8 +18,19 @@ struct DiskStatus: Decodable, Equatable {
     var lastUpload: String?
     var lastSnapshot: String?
     var lastError: String?
+    var batchDoneBytes: Int64?
+    var batchTotalBytes: Int64?   // 0 when nothing is waiting
+    var etaSeconds: Int64?
 
-    var pendingBytes: Int64 { (dirtyBytes ?? 0) + (uploadingBytes ?? 0) }
+    /// 0...1 for the current upload batch, or nil when there's nothing to show.
+    var progress: Double? {
+        guard let total = batchTotalBytes, total > 0 else { return nil }
+        return min(1, max(0, Double(batchDoneBytes ?? 0) / Double(total)))
+    }
+
+    /// Not yet uploaded. The pack being uploaded is built from still-dirty blocks, so it's
+    /// (about) a subset of dirtyBytes: the larger of the two, never the sum.
+    var pendingBytes: Int64 { max(dirtyBytes ?? 0, uploadingBytes ?? 0) }
 }
 
 enum ControlError: LocalizedError {

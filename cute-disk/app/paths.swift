@@ -9,6 +9,8 @@ enum Paths {
 
     static let dataDir = home + "/Library/Application Support/Cute Disk"
     static let socket = env["CUTEDISK_SOCKET"] ?? dataDir + "/control.sock"
+    /// Written by the engine when it stopped because Keychain access was denied.
+    static let keychainMarker = dataDir + "/needs-keychain"
     static let config = env["CUTEDISK_CONFIG"] ?? dataDir + "/config.env"
     static let log = env["CUTEDISK_LOG"] ?? home + "/Library/Logs/Cute Disk.log"
     static let defaultMountpoint = home + "/Cute Disk"

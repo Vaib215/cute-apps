@@ -175,9 +175,9 @@ every connected server, mention that).
 | Symptom | Check / fix |
 |---|---|
 | Menu says "isn't running" | `"$CD" status`. If that answers, quit and reopen the app. If not: menu → **Start Disk**, then read `~/Library/Logs/Cute Disk.log`. |
-| `launchctl print gui/$(id -u)/com.vaib215.cutedisk.daemon` shows `last exit code = 78: EX_CONFIG` | The app was updated/re-signed: open the app (it re-registers itself) or menu → Start Disk. |
+| Engine won't start | `launchctl print gui/$(id -u)/com.vaib215.cutedisk.engine` and the log. The engine runs from `~/Library/LaunchAgents/com.vaib215.cutedisk.engine.plist`; menu → **Start Disk** rewrites and reloads it. If launchd refuses to load it, check System Settings → General → Login Items that Cute Disk is allowed in the background. |
 | "Offline: will retry" | Internet/VPN. Telegram may be blocked on the network; the disk still works from cache and uploads later. |
-| Keychain prompt "cutedisk wants to use…" | Expected once after an update with a different signature: **Always Allow**. If it repeats after every build, run `tools/make-signing-cert.sh` and rebuild. |
+| Keychain prompt "cutedisk wants to access key 'Cute Disk'" | Expected **once after each app update** (the app is self-signed, so macOS asks again for each new build): the person clicks **Always Allow** and types their Mac password. If they cancel, the engine stops cleanly (no repeat prompts) and the menu says "needs Keychain permission"; **Start Disk** asks again. Never change the Keychain item's access control to silence this. |
 | `cutedisk setup` says the channel already holds a Cute Disk | Use **Restore existing disk** with the original password, or a new channel. |
 | "wrong password" on restore | There's no recovery; try other passwords they may have used. |
 | Copies fail with "disk full" | Uploads paused or offline while over the limit: resume / reconnect, or free space. |

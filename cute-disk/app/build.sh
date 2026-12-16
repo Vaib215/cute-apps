@@ -69,6 +69,9 @@ if [[ "$1" != release ]]; then
     LOG_KEYS="<key>StandardOutPath</key><string>$LOG</string>
     <key>StandardErrorPath</key><string>$LOG</string>"
 fi
+# Legacy (1.0) SMAppService agent for the engine. The app no longer registers it (launchd pinned
+# it to the engine's code hash, so updates broke it with EX_CONFIG); it stays in the bundle only
+# so the app can unregister it once when migrating to the classic LaunchAgent (services.swift).
 cat > "$APP/Contents/Library/LaunchAgents/$ID.daemon.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -142,8 +145,8 @@ fi
 mv "$APP" "$DEST"
 rm -rf "$DEST.old"
 echo "Installed $DEST"
-# launchd won't spawn the engine from a re-signed bundle until the agent is registered
-# again; the app does that at launch when the engine changed (LoginService.refreshAfterUpdate).
-if launchctl print "gui/$(id -u)/$ID.daemon" >/dev/null 2>&1 || [[ "$1" != install ]]; then
-    open -a "$DEST"
+# Reopen the app if the engine is installed: at launch it notices the new build and restarts
+# the engine on it (LoginService.refreshAfterUpdate).
+if [[ -f "$HOME/Library/LaunchAgents/$ID.engine.plist" || "$1" != install ]]; then
+    open -a "$DEST"   # the app restarts the engine when it sees a new build
 fi

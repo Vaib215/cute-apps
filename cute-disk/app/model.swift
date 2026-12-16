@@ -96,12 +96,18 @@ final class AppModel: ObservableObject {
     /// Starts the daemon through its login agent (or kicks the agent if it's already registered).
     func startDisk() {
         actionError = nil
-        do {
-            // Re-registering also repairs an agent launchd won't spawn after an update.
-            if LoginService.daemon.state == .enabled { try LoginService.daemon.reregister() } else { try LoginService.daemon.register() }
-        } catch { actionError = "Couldn't start Cute Disk: \(error.localizedDescription)" }
-        servicesTick += 1
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.refresh() }
+        DispatchQueue.global().async {
+            var failure: String?
+            do {
+                // Re-registering also repairs an agent launchd won't spawn after an update.
+                if LoginService.daemon.state == .enabled { try LoginService.daemon.reregister() } else { try LoginService.daemon.register() }
+            } catch { failure = "Couldn't start Cute Disk: \(error.localizedDescription)" }
+            DispatchQueue.main.async {
+                self.actionError = failure
+                self.servicesTick += 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.refresh() }
+            }
+        }
     }
 
     /// Unmounts cleanly, then unloads the daemon's agent so launchd doesn't start it again.
@@ -148,6 +154,15 @@ enum Fmt {
         if let d = f.date(from: s) { return d }
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return f.date(from: s)
+    }
+
+    /// "about 3 min left", "under a minute left", "about 1 h 20 min left".
+    static func timeLeft(_ seconds: Int64) -> String {
+        if seconds < 60 { return "under a minute left" }
+        let mins = (seconds + 59) / 60
+        if mins < 60 { return "about \(mins) min left" }
+        let h = mins / 60, m = mins % 60
+        return m == 0 ? "about \(h) h left" : "about \(h) h \(m) min left"
     }
 
     static func ago(_ d: Date) -> String {
