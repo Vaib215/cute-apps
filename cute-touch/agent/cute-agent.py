@@ -169,8 +169,10 @@ def shared_missed(agent):
         agent.seen = len(SHARED)
     if not new:
         return ""
-    lines = ['%s: "%s"' % ("User" if r == "user" else "You (another task)", t) for _, r, t in new[-8:]]
-    return "(Earlier in this conversation, handled in a parallel task:\n" + "\n".join(lines) + ")\n\n"
+    lines = ['%s: "%s"' % ("User" if r == "user" else "Assistant", t) for _, r, t in new[-8:]]
+    return ("(Background only: another assistant running alongside you handled or is handling these. "
+            "Don't redo them; use them only to understand references like \"it\" or \"that\".\n"
+            + "\n".join(lines) + ")\n\nYour task:\n")
 
 
 # ---------------------------------------------------------------- the agent

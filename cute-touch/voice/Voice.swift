@@ -564,6 +564,14 @@ final class VoiceEngine: @unchecked Sendable {
     private var restartToken = 0
     private var restartBackoff = 0.5
     private var listenerBlock: AudioObjectPropertyListenerBlock?
+    // Watchdog: a running engine can deliver no audio at all (seen when a screen recording with the
+    // mic starts or is running: voice processing comes up deaf). Restart it; if voice processing
+    // keeps coming up deaf, use the plain mic for a while.
+    private var lastBufferAt: UInt64 = 0          // set from the tap (audio thread), under bufLock
+    private let bufLock = NSLock()
+    private var watchdog: DispatchSourceTimer?
+    private var deafStarts = 0
+    private var noVPUntil: UInt64 = 0
     private var wantListening: Bool {
         get { flagLock.lock(); defer { flagLock.unlock() }; return _want }
         set { flagLock.lock(); _want = newValue; flagLock.unlock() }
@@ -1142,7 +1150,8 @@ final class VoiceEngine: @unchecked Sendable {
         // Echo-cancelled first; if voice processing can't start on this device, fall back to the
         // raw mic (barge-in then uses a much higher threshold while we speak, see ingest()).
         var firstError: Error?
-        for vp in (Self.forceNoVoiceProcessing ? [false] : [true, false]) {
+        let plainOnly = Self.forceNoVoiceProcessing || DispatchTime.now().uptimeNanoseconds < noVPUntil
+        for vp in (plainOnly ? [false] : [true, false]) {
             do {
                 try buildAndStartEngine(voiceProcessing: vp)
                 setEchoCancelled(vp)
@@ -1189,6 +1198,7 @@ final class VoiceEngine: @unchecked Sendable {
         // format nil = the bus's own format (with voice processing it can differ from the hardware's).
         input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(inFmt.sampleRate / 50), format: nil) { [weak self] buf, _ in
             guard let self else { return }
+            self.bufLock.lock(); self.lastBufferAt = DispatchTime.now().uptimeNanoseconds; self.bufLock.unlock()
             if buf.format.sampleRate != mono.sampleRate {
                 guard let f = AVAudioFormat(standardFormatWithSampleRate: buf.format.sampleRate, channels: 1),
                       let m = Self.extractMono(buf, format: f) else { return }
@@ -1217,9 +1227,35 @@ final class VoiceEngine: @unchecked Sendable {
             }
         }
         restartBackoff = 0.5
+        startWatchdog(voiceProcessing: voiceProcessing)
+    }
+
+    private func startWatchdog(voiceProcessing: Bool) {
+        watchdog?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: audioQ)
+        t.schedule(deadline: .now() + 0.5, repeating: 0.5)
+        t.setEventHandler { [weak self] in
+            guard let self, self.engine != nil, self.wantListening else { return }
+            self.bufLock.lock(); let last = self.lastBufferAt; self.bufLock.unlock()
+            let now = DispatchTime.now().uptimeNanoseconds
+            let quietFor = Double(now - max(last, self.engineStartedAt)) / 1e9
+            if last > self.engineStartedAt && quietFor < 1.2 { self.deafStarts = 0; return }
+            guard quietFor >= 1.2 else { return }
+            self.deafStarts += 1
+            if voiceProcessing && self.deafStarts >= 2 {
+                self.noVPUntil = now + 600 * 1_000_000_000   // 10 min on the plain mic
+                Self.log("mic: voice processing delivers no audio; using the plain mic for 10 min")
+            }
+            Self.log("mic: no audio for \(String(format: "%.1f", quietFor)) s (vp=\(voiceProcessing)); restarting")
+            self.watchdog?.cancel(); self.watchdog = nil
+            self.scheduleAudioRestart("no audio from the microphone")
+        }
+        watchdog = t
+        t.resume()
     }
 
     private func teardownAudioEngine() {
+        watchdog?.cancel(); watchdog = nil
         if let o = configObserver { NotificationCenter.default.removeObserver(o); configObserver = nil }
         guard let e = engine else { return }
         ttsLock.lock()

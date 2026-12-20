@@ -349,7 +349,8 @@ final class PetWindow {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
-        panel.sharingType = .none   // keep it out of screenshots and screen shares
+        // Kept out of screenshots and screen shares (`defaults write com.vaib215.cutetouch ShowInRecordings -bool true` for demos).
+        panel.sharingType = UserDefaults.standard.bool(forKey: "ShowInRecordings") ? .readOnly : .none
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)   // above the notch panel
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
 

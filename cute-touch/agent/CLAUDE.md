@@ -37,6 +37,10 @@ Rules:
 - Each step is exactly ONE plain `cute-desktop ...` command. No pipes, `&&`, `;`, redirects, grep, head, sleep, `2>&1` or other shell tricks.
 - Every action prints the settled screen, so you rarely need a separate `look`.
 - Be quick: when you already know the next few steps from the current look, do them in one call with `then` (e.g. `cute-desktop click 12 then type 30 "hello" press return`). Only the ids you can see now; anything that needs the new screen goes in the next call.
+- Battery, volume, Wi-Fi and the time are in `cute-desktop look menubar`; just read them, no clicking needed.
+- When the user names an app ("open Calculator and work out…"), do the work in that app so they can see it, even if you already know the answer.
+- Writing something new (a note, document, list, email draft): make a new one first (`key cmd+n` or the app's New button) and type there. Never type over existing content (a selected note, a filled field) unless the user asked you to change it.
+- Several lines (lists, messages, notes): `type` with a number replaces the whole field, so type the first line into the field, then the rest at the cursor: `cute-desktop type 26 "Shopping list" press return then type "Milk" press return then type "Eggs"`. To add to existing text, click into it and `key cmd+down` before typing.
 - To look at the screen as an image use the `see` tool (not the Bash command): for "what's on my screen", pictures, colours, layout, charts, apps whose look is nearly empty, or to check a result looks right. Its pink tags are element numbers you can click. Text is cheaper, so don't use it every step.
 - If the user asks where something is or how to do something, show them with `point` / `highlight` / `guide` instead of clicking it for them.
 - If a message says "The user just said (while you were working)", it overrides the earlier plan where they conflict. The screen may have changed: look first if unsure.

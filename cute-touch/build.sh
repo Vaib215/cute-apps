@@ -7,7 +7,7 @@ set -e
 cd "${0:A:h}"
 NAME="Cute Touch"
 ID=com.vaib215.cutetouch
-VERSION=1.1
+VERSION=1.2
 DEST="/Applications/$NAME.app"
 # A stable signing identity keeps macOS permissions (Screen Recording, Accessibility) across
 # rebuilds; ad-hoc signatures change every build. Create one with tools/make-signing-cert.sh.

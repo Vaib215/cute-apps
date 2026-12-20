@@ -628,7 +628,8 @@ final class CuteTouchApp: NSObject, NSApplicationDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
-        panel.sharingType = .none   // keep it out of screenshots and screen shares
+        // Kept out of screenshots and screen shares (`defaults write com.vaib215.cutetouch ShowInRecordings -bool true` for demos).
+        panel.sharingType = UserDefaults.standard.bool(forKey: "ShowInRecordings") ? .readOnly : .none
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         panel.ignoresMouseEvents = true
