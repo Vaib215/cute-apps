@@ -3,10 +3,10 @@ import ApplicationServices
 
 enum ActionKind: String, Codable, CaseIterable {
     case none, openPanel, playPause, nextTrack, previousTrack, muteToggle, lockScreen, screenshot, screenshotFull
-    case switchApp, openApp, shortcut, shell
+    case switchApp, openApp, shortcut, shell, voice
 
     /// Kinds that need no extra value and can be picked straight from the menu.
-    static let simple: [ActionKind] = [.openPanel, .switchApp, .playPause, .nextTrack, .previousTrack, .muteToggle, .lockScreen, .screenshotFull, .screenshot, .none]
+    static let simple: [ActionKind] = [.voice, .openPanel, .switchApp, .playPause, .nextTrack, .previousTrack, .muteToggle, .lockScreen, .screenshotFull, .screenshot, .none]
 
     var title: String {
         switch self {
@@ -23,6 +23,7 @@ enum ActionKind: String, Codable, CaseIterable {
         case .openApp: "Open app"
         case .shortcut: "Run shortcut"
         case .shell: "Shell command"
+        case .voice: "Voice command"
         }
     }
 
@@ -41,6 +42,7 @@ enum ActionKind: String, Codable, CaseIterable {
         case .openApp: "app.fill"
         case .shortcut: "square.stack.3d.up.fill"
         case .shell: "terminal.fill"
+        case .voice: "waveform"
         }
     }
 
@@ -65,7 +67,7 @@ struct GestureAction: Codable, Equatable {
 enum ActionRunner {
     static func run(_ action: GestureAction) {
         switch action.kind {
-        case .none, .openPanel, .switchApp: break   // handled by the app model
+        case .none, .openPanel, .switchApp, .voice: break   // handled by the app model
         case .playPause: postMediaKey(16)        // NX_KEYTYPE_PLAY
         case .nextTrack: postMediaKey(17)        // NX_KEYTYPE_NEXT
         case .previousTrack: postMediaKey(18)    // NX_KEYTYPE_PREVIOUS

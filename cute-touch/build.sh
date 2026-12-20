@@ -7,7 +7,7 @@ set -e
 cd "${0:A:h}"
 NAME="Cute Touch"
 ID=com.vaib215.cutetouch
-VERSION=1.0
+VERSION=1.1
 DEST="/Applications/$NAME.app"
 # A stable signing identity keeps macOS permissions (Screen Recording, Accessibility) across
 # rebuilds; ad-hoc signatures change every build. Create one with tools/make-signing-cert.sh.
@@ -34,6 +34,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>26.0</string>
     <key>LSUIElement</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>Cute Touch listens for voice commands while you hold the voice gesture.</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>Cute Touch turns your voice commands into text on this Mac.</string>
 </dict>
 </plist>
 PLIST
@@ -71,11 +73,31 @@ cat > "$APP/Contents/Library/LaunchAgents/$ID.login.plist" <<PLIST
 </plist>
 PLIST
 
-swiftc -O *.swift -o "$APP/Contents/MacOS/CuteTouch"
+swiftc -O *.swift voice/Voice.swift -o "$APP/Contents/MacOS/CuteTouch"
+
+# Voice commands: the agent runner (agent/) and cute-desktop, which it uses to operate the Mac.
+# cute-desktop's source lives in github.com/Vaib215/skills (cute-desktop/src): a clone next to
+# cute-apps, $CUTE_DESKTOP_SRC, or a fresh shallow clone in build/.
+CD_SRC="${CUTE_DESKTOP_SRC:-}"
+if [[ -z "$CD_SRC" && -d ../../skills/cute-desktop/src ]]; then
+    CD_SRC=../../skills/cute-desktop/src
+elif [[ -z "$CD_SRC" ]]; then
+    if [[ -d build/skills ]]; then git -C build/skills pull -q --ff-only
+    else git clone -q --depth 1 https://github.com/Vaib215/skills build/skills; fi
+    CD_SRC=build/skills/cute-desktop/src
+fi
+mkdir -p "$APP/Contents/Helpers" "$APP/Contents/Resources/agent"
+swiftc -O -swift-version 5 "$CD_SRC"/*.swift -o "$APP/Contents/Helpers/cute-desktop"
+cp agent/cute-agent.py agent/cute-see-mcp.py agent/CLAUDE.md "$APP/Contents/Resources/agent/"
+
+sign() {  # the helper first: an app with unsigned code inside doesn't verify
+    codesign --force --sign "$1" "$APP/Contents/Helpers/cute-desktop"
+    codesign --force --sign "$1" "$APP"
+}
 if [[ "$1" == release ]]; then
     # Downloads can't use your local identity; ad-hoc it is (users approve it once in
     # System Settings → Privacy & Security → Open Anyway).
-    codesign --force --sign - "$APP"
+    sign -
     STAGE=build/dmg
     rm -rf "$STAGE" && mkdir -p "$STAGE"
     cp -R "$APP" "$STAGE/"
@@ -87,10 +109,10 @@ if [[ "$1" == release ]]; then
     echo "$DMG"
     exit 0
 elif security find-identity -p codesigning | grep -q "\"$SIGN_ID\""; then
-    codesign --force --sign "$SIGN_ID" "$APP"
+    sign "$SIGN_ID"
 else
     echo "note: no \"$SIGN_ID\" identity; signing ad-hoc (permissions reset on every rebuild)." >&2
-    codesign --force --sign - "$APP"
+    sign -
 fi
 [[ "$1" == app ]] && exit 0
 

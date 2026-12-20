@@ -6,7 +6,8 @@
 
 <p align="center">
   Tap the bezel of a MacBook that has no touchscreen.<br>
-  A little pet in the menu bar shows you where.
+  A little pet in the menu bar shows you where.<br>
+  Talk to it, and it uses your Mac for you.
 </p>
 
 <p align="center">
@@ -26,7 +27,7 @@
 
 A MacBook has an ambient light sensor in the bezel, just right of the camera, which macOS uses for
 auto-brightness. Cute Touch reads it about ten times a second. When your fingertip covers it the light
-drops, and the pattern of covers becomes a gesture. Nothing else is involved: no camera, no microphone.
+drops, and the pattern of covers becomes a gesture. Gestures need nothing else: no camera, no microphone.
 
 ## Features
 
@@ -57,6 +58,24 @@ drops, and the pattern of covers becomes a gesture. Nothing else is involved: no
   that window forward.
 - **Dark** or native **Liquid Glass**.
 
+**Voice commands** (optional)
+- Set any gesture to **Voice command** (double-clicking the pet is a good one), then just say what you
+  want: *"turn on dark mode"*, *"message Sam on WhatsApp that I'm running late"*, *"what's using my
+  CPU?"*, *"show me where the Bluetooth settings are"*.
+- It operates your apps while you watch: a pink cursor glides to what it clicks, and the keys it presses
+  and the text it types show on screen.
+- A panel at the bottom of the screen shows what you said, each step as it happens, and the answer,
+  which fades away. Only questions are spoken (in the Siri voice), and you answer them out loud.
+- **Interrupt any time:** speak while it works to change the plan, or say *"stop"* (or press Esc
+  twice) to stop it.
+- **Several things at once:** start with *"also…"* or *"meanwhile…"* while a task is running and a
+  second one runs alongside it, with its own cursor colour.
+- Follow-ups keep the conversation going: *"yes, send it"*, *"the second one"*.
+- It asks before sending, deleting or paying for anything you didn't clearly ask for.
+- Under the hood: [Claude Code](https://claude.com/claude-code) with Claude Haiku, driving your apps
+  through [cute-desktop](https://github.com/Vaib215/skills/tree/main/cute-desktop), a fast computer-use
+  tool built for this. It reads apps through Accessibility, and takes a screenshot when it needs to see.
+
 **Settings**
 - **Open at login** (on by default; it shows up under Login Items in System Settings).
 - Every timing (double-tap window, hold length, hover delays, and so on) is a slider.
@@ -71,12 +90,22 @@ drops, and the pattern of covers becomes a gesture. Nothing else is involved: no
 - A MacBook with an ambient light sensor. Built and tested on an M1 MacBook Air; other Apple
   Silicon MacBooks should work the same way.
 - macOS 26 (Tahoe) or newer, and the Xcode 26 command line tools (Swift 6.2+) to build it.
+- For voice commands: [Claude Code](https://claude.com/claude-code), signed in (run `claude` once in
+  Terminal), and the Xcode command line tools (`xcode-select --install`, for `python3`). The Mac's
+  system voice sets how it sounds: pick a Siri voice in System Settings → Accessibility → Read & Speak.
 
 ## Permissions
 
-- **Screen Recording:** only for window previews and the full-screen screenshot action.
-- **Accessibility:** only for the media-key actions and for raising one specific window from a preview.
-- No network access. Nothing leaves your Mac.
+- **Screen Recording:** for window previews, the full-screen screenshot action, and voice commands
+  that need to look at the screen.
+- **Accessibility:** for the media-key actions, raising one specific window from a preview, and voice
+  commands (to read and use your apps).
+- **Microphone and Speech Recognition:** only for voice commands, and only while a voice session is
+  open. Speech is turned into text on your Mac.
+- Without voice commands there's no network access and nothing leaves your Mac. With them, what you
+  say (as text) and what the agent reads on screen go to Anthropic through your own Claude Code
+  account, like any Claude Code session. A log of each voice session stays on your Mac in
+  `~/Library/Logs/Cute Touch/voice`.
 
 The pet and the panel are hidden from screenshots and screen sharing, so they never end up in your
 captures.
@@ -98,6 +127,10 @@ captures.
 ./build.sh app                 # only builds build/Cute Touch.app
 ./build.sh release             # build/CuteTouch-<version>.dmg (ad-hoc signed, for Releases)
 ```
+
+Voice commands bundle `agent/` (the runner Cute Touch talks to) and cute-desktop, which the build
+compiles from a [Vaib215/skills](https://github.com/Vaib215/skills) clone next to `cute-apps`, from
+`$CUTE_DESKTOP_SRC`, or from a fresh clone in `build/`.
 
 Open **Cute Touch** from Launchpad or Spotlight to see the panel. Open Settings with the ⚙︎ in the panel,
 by right-clicking the pet, or with `"/Applications/Cute Touch.app/Contents/MacOS/CuteTouch" --settings`.

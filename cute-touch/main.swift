@@ -241,6 +241,8 @@ final class AppModel: ObservableObject {
     ]
 
     func action(for g: Gesture) -> GestureAction { assignments[g] ?? GestureAction(kind: .none) }
+    var onVoice: (() -> Void)?
+    var voiceActive: (() -> Bool)?
 
     /// A tap may fire before we know whether a second tap follows when that's harmless:
     /// opening the panel can be undone, and with no double-tap action there's nothing to wait for.
@@ -290,7 +292,10 @@ final class AppModel: ObservableObject {
             setExpanded(!expanded)
             return
         }
+        // While a voice task runs, a tap on the sensor (or any voice gesture) stops it.
+        if voiceActive?() == true, action.kind == .voice || g == .tap { onVoice?(); return }
         guard action.kind != .none else { return }
+        if action.kind == .voice { onVoice?(); return }
         if action.kind == .switchApp { switchToLastApp() } else { ActionRunner.run(action) }
     }
 
@@ -597,6 +602,8 @@ final class CuteTouchApp: NSObject, NSApplicationDelegate {
     private var moveMonitors: [Any] = []
     private var keyMonitor: Any?
     private var pausedObserver: AnyCancellable?
+    private let voice = VoiceController()
+    private var hud: VoiceHUDPanel!
 
     func applicationDidFinishLaunching(_ note: Notification) {
         // Single instance: launchd and Launchpad can both start us. A second copy just asks the
@@ -657,6 +664,17 @@ final class CuteTouchApp: NSObject, NSApplicationDelegate {
             self.cat.model.kind = self.model.pet
         }
         cat.onMoved = { [weak self] in self?.positionPanel() }
+
+        // Voice: a HUD at the bottom centre of the screen, toggled by the "Voice command" gesture.
+        hud = VoiceHUDPanel(caption: voice.caption)
+        hud.orderFrontRegardless()
+        model.onVoice = { [weak self] in self?.voice.toggle() }
+        model.voiceActive = { [weak self] in self?.voice.isActive ?? false }
+        voice.onBounce = { [weak self] in self?.cat.model.bounce() }
+        // Only when a gesture is set to "Voice command": load the voice and start the agent runner early.
+        if Gesture.allCases.contains(where: { model.action(for: $0).kind == .voice }) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.voice.prewarm() }
+        }
         positionPanel()
 
         // Recent apps + running dots for the notch launcher.
@@ -695,6 +713,11 @@ final class CuteTouchApp: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.sensor.instantTap = self.model.instantTap
             self.sensor.instantDouble = self.model.instantDouble
+            // Setting up a voice gesture: get Accessibility now rather than on the first command.
+            if Gesture.allCases.contains(where: { self.model.action(for: $0).kind == .voice }) {
+                VoiceController.ensureAccessibility()
+                self.voice.prewarm()
+            }
         }
         pausedObserver = model.$paused.sink { [weak self] p in
             guard let self else { return }
@@ -706,6 +729,7 @@ final class CuteTouchApp: NSObject, NSApplicationDelegate {
                                                object: nil, queue: .main) { [weak self] _ in
             self?.positionPanel()
             self?.cat.position()
+            self?.hud?.position()
         }
         // Don't burn sensor polls while the machine sleeps.
         let ws = NSWorkspace.shared.notificationCenter

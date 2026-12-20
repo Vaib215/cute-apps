@@ -1,0 +1,427 @@
+// Voice commands: listen (echo-cancelled), send what the user says to the local agent runner
+// (cute-agent), let them steer or stop it mid-task, and speak its short replies.
+import AppKit
+import SwiftUI
+
+/// What the caption bubble under the pet shows.
+struct VoiceStep: Equatable { var text: String; var worker: String }
+
+final class VoiceCaption: ObservableObject {
+    enum Mode { case hidden, listening, working, speaking, stopped }
+    @Published var mode: Mode = .hidden
+    @Published var heard = ""      // live transcript of the user
+    @Published var status = ""     // one-line status under the title
+    @Published var steps: [VoiceStep] = []   // what the agent did, in plain words
+    @Published var reply = ""      // the agent's answer (fades) or question (stays)
+    @Published var replyWorker = "voice"
+    @Published var busyWorkers: Set<String> = []   // parallel tasks running (voice, voice2…)
+    @Published var multi = false   // more than one worker this session: tag lines with their colour
+    @Published var isQuestion = false
+    @Published var slow = false    // a step is taking a while
+}
+
+final class VoiceController {
+    let caption = VoiceCaption()
+    private var engine: VoiceEngine?
+    private var events: URLSessionDataTask?
+    private var eventsBuffer = Data()
+    private var taskRunning = false
+    /// Follow-ups continue the same agent conversation until it's been quiet this long.
+    private var lastTurn: Date = .distantPast
+    private let conversationGap: TimeInterval = 300
+    // Speaking up while working: short progress lines so a long task isn't silent.
+    private var taskStarted: Date = .distantPast
+    private var lastSpoken: Date = .distantPast
+    private var heartbeats = 0
+    private var heartbeat: Timer?
+    private var awaitingAnswer = false
+
+    /// What gets spoken: "questions" (default), "replies" (questions + final answers) or "all".
+    private var speakPolicy: String { UserDefaults.standard.string(forKey: "VoiceSpeak") ?? "questions" }
+
+    private func say(_ text: String, kind: String = "progress") {
+        let p = speakPolicy
+        let allowed = kind == "question" || (kind == "reply" && p != "questions") || p == "all"
+        guard allowed else { return }
+        lastSpoken = Date()
+        engine?.speak(text)
+    }
+
+    private var replyFade: DispatchWorkItem?
+    /// Show the answer on screen; questions stay until answered, answers fade.
+    private func showReply(_ text: String, worker: String = "voice") {
+        replyFade?.cancel()
+        caption.reply = text
+        caption.replyWorker = worker
+        caption.isQuestion = text.hasSuffix("?")
+        guard !caption.isQuestion else { return }
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, !self.taskRunning else { return }
+            withAnimation { self.caption.reply = "" }
+            if !self.active { withAnimation { self.caption.mode = .hidden } }
+        }
+        replyFade = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + min(20, 5 + Double(text.count) / 18), execute: w)
+    }
+
+    /// "cute-desktop open WhatsApp" → "Opening WhatsApp."; nil for steps not worth saying.
+    private func narration(_ cmd: String) -> String? {
+        var words = cmd.split(separator: " ").map(String.init)
+        if words.first == "cute-desktop" { words.removeFirst() }
+        guard let verb = words.first else { return nil }
+        let rest = words.dropFirst().filter { !$0.hasPrefix("--") }.joined(separator: " ")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
+        switch verb {
+        case "open":
+            if rest.hasPrefix("/") || rest.hasPrefix("~") { return "Opening the file." }
+            if rest.contains(":") { return "Opening it." }
+            return rest.isEmpty ? nil : "Opening \(rest)."
+        case "type": return "Typing it."
+        default: return nil
+        }
+    }
+
+    private func startHeartbeat() {
+        heartbeat?.invalidate()
+        heartbeats = 0
+        heartbeat = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self, self.active, self.taskRunning else { return }
+            if self.engine?.isSpeaking == true { return }
+            let quiet = Date().timeIntervalSince(max(self.lastSpoken, self.taskStarted))
+            self.caption.slow = quiet > 8
+            if quiet > 8, self.heartbeats < 2 {
+                self.heartbeats += 1
+                self.say(self.heartbeats == 1 ? "Still on it." : "Almost there.")   // spoken only with VoiceSpeak=all
+            }
+        }
+    }
+    private var active = false
+    private var idleTimer: Timer?
+    private var escMonitor: Any?
+    private var lastEsc: TimeInterval = 0
+    private let base = URL(string: "http://127.0.0.1:8790")!
+    var isActive: Bool { active }
+    /// The pet reacts (bounce) to things happening.
+    var onBounce: (() -> Void)?
+
+    // MARK: session
+
+    /// Load the voice engine (and the Siri voice, ~2–3 s) ahead of the first command.
+    func prewarm() {
+        guard engine == nil else { return }
+        engine = VoiceEngine(localeIDs: UserDefaults.standard.stringArray(forKey: "VoiceLocales") ?? ["en-IN", "hi-IN"])
+        ensureAgent()
+    }
+
+    /// Gesture entry point: start a voice session, or stop everything if one is running.
+    func toggle() {
+        if active { stopAll(reason: "Stopped") } else { start() }
+    }
+
+    /// Voice commands drive other apps through cute-desktop, which runs as Cute Touch's child, so
+    /// Cute Touch itself needs Accessibility. Ask for it (and open the right Settings page) if missing.
+    @discardableResult
+    static func ensureAccessibility(prompt: Bool = true) -> Bool {
+        if AXIsProcessTrusted() { return true }
+        guard prompt else { return false }
+        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+        return false
+    }
+
+    func start() {
+        guard Self.ensureAccessibility() else {
+            caption.heard = ""
+            caption.mode = .stopped
+            caption.status = "Turn on Cute Touch in Settings → Privacy & Security → Accessibility, then try again."
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+                guard let self, !self.active else { return }
+                withAnimation { self.caption.mode = .hidden }
+            }
+            return
+        }
+        active = true
+        caption.heard = ""
+        caption.status = ""
+        caption.mode = .listening
+        ensureAgent()
+        connectEvents()
+        watchEsc()
+        let e = engine ?? VoiceEngine(localeIDs: UserDefaults.standard.stringArray(forKey: "VoiceLocales") ?? ["en-IN", "hi-IN"])
+        engine = e
+        e.onEvent = { [weak self] ev in self?.handle(ev) }
+        Task { @MainActor in
+            do { try await e.start() } catch {
+                self.caption.status = "Mic/speech unavailable: \(error.localizedDescription)"
+                self.finishSoon(after: 4)
+            }
+        }
+        armIdle()
+    }
+
+    /// Hard stop: agent, speech, drawings, mic.
+    func stopAll(reason: String) {
+        post("/stop", nil)
+        engine?.stopSpeaking()
+        engine?.stop()
+        taskRunning = false
+        caption.busyWorkers = []
+        caption.mode = .stopped
+        caption.status = reason
+        endSession(after: 1.2)
+    }
+
+    private func endSession(after: TimeInterval) {
+        active = false
+        heartbeat?.invalidate()
+        idleTimer?.invalidate()
+        if let m = escMonitor { NSEvent.removeMonitor(m); escMonitor = nil }
+        events?.cancel(); events = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + after) { [weak self] in
+            guard let self, !self.active, self.caption.reply.isEmpty || self.caption.mode == .stopped else { return }
+            withAnimation { self.caption.mode = .hidden }
+        }
+    }
+
+    private func finishSoon(after: TimeInterval) {
+        engine?.stop()
+        endSession(after: after)
+    }
+
+    /// Close the mic after a quiet spell with nothing running.
+    private func armIdle() {
+        idleTimer?.invalidate()
+        idleTimer = Timer.scheduledTimer(withTimeInterval: awaitingAnswer ? 30 : 10, repeats: false) { [weak self] _ in
+            guard let self, self.active, !self.taskRunning, !(self.engine?.isSpeaking ?? false) else { self?.armIdle(); return }
+            self.finishSoon(after: 0.5)
+        }
+    }
+
+    // MARK: voice events
+
+    private func handle(_ ev: VoiceEvent) {
+        guard active else { return }
+        switch ev {
+        case .listening:
+            if caption.mode != .working { caption.mode = .listening }
+        case .speechStarted, .bargeIn:
+            armIdle()
+        case .partial(let t):
+            caption.heard = t
+            armIdle()
+        case .stopWord:
+            stopAll(reason: "Stopped")
+        case .final(let t):
+            let text = t.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            caption.heard = text
+            onBounce?()
+            if taskRunning {
+                caption.status = isParallel(text) ? "Starting that alongside…" : "Changing plan…"
+                post("/steer", ["text": text])
+            } else if Date().timeIntervalSince(lastTurn) < conversationGap {
+                // A follow-up ("yes, send it"): same conversation, so the agent keeps the context.
+                caption.status = "On it…"
+                taskRunning = true
+                post("/steer", ["text": text])
+            } else {
+                caption.status = "On it…"
+                taskRunning = true
+                post("/task", ["text": text])
+            }
+            lastTurn = Date()
+            taskStarted = Date()
+            awaitingAnswer = false
+            replyFade?.cancel()
+            if caption.busyWorkers.isEmpty { caption.steps = []; caption.multi = false }
+            caption.reply = ""
+            caption.isQuestion = false
+            caption.slow = false
+            startHeartbeat()
+            caption.mode = .working
+            armIdle()
+        case .speakingStarted:
+            caption.mode = .speaking
+        case .speakingFinished:
+            caption.mode = taskRunning ? .working : .listening
+            armIdle()
+        case .error(let m):
+            caption.status = m
+        }
+    }
+
+    // MARK: agent runner (cute-agent on 127.0.0.1:8790)
+
+    /// The runner ships inside the app (Contents/Resources/agent); `AgentScript` points at another copy.
+    private var agentScript: String {
+        UserDefaults.standard.string(forKey: "AgentScript")
+            ?? Bundle.main.resourceURL!.appendingPathComponent("agent/cute-agent.py").path
+    }
+
+    /// Start the runner if it isn't answering.
+    private func ensureAgent() {
+        var req = URLRequest(url: base.appendingPathComponent("health"))
+        req.timeoutInterval = 0.5
+        URLSession.shared.dataTask(with: req) { [weak self] _, resp, _ in
+            guard let self, (resp as? HTTPURLResponse)?.statusCode != 200 else { return }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            p.arguments = ["-I", self.agentScript]
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = (env["PATH"] ?? "") + ":/opt/homebrew/bin:\(NSHomeDirectory())/.local/bin"
+            p.environment = env
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+        }.resume()
+    }
+
+    private func post(_ path: String, _ body: [String: String]?) {
+        var req = URLRequest(url: base.appendingPathComponent(path))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body ?? [:])
+        req.timeoutInterval = 5
+        // The runner may still be starting: retry a few times.
+        func send(_ tries: Int) {
+            URLSession.shared.dataTask(with: req) { _, resp, err in
+                if (err != nil || resp == nil), tries > 0 {
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) { send(tries - 1) }
+                }
+            }.resume()
+        }
+        send(8)
+    }
+
+    private lazy var sseSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 3600
+        cfg.timeoutIntervalForResource = 3600
+        return URLSession(configuration: cfg, delegate: SSEDelegate(self), delegateQueue: .main)
+    }()
+
+    private func connectEvents(retries: Int = 10) {
+        events?.cancel()
+        eventsBuffer = Data()
+        var req = URLRequest(url: base.appendingPathComponent("events"))
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        let t = sseSession.dataTask(with: req)
+        events = t
+        t.resume()
+        sseRetries = retries
+    }
+    fileprivate var sseRetries = 0
+
+    fileprivate func sseFailed() {
+        guard active, sseRetries > 0 else { return }
+        let left = sseRetries - 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.connectEvents(retries: left) }
+    }
+
+    fileprivate func sseData(_ d: Data) {
+        eventsBuffer.append(d)
+        while let r = eventsBuffer.range(of: Data("\n\n".utf8)) {
+            let chunk = String(decoding: eventsBuffer[..<r.lowerBound], as: UTF8.self)
+            eventsBuffer.removeSubrange(..<r.upperBound)
+            for line in chunk.split(separator: "\n") where line.hasPrefix("data:") {
+                let json = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] { agentEvent(obj) }
+            }
+        }
+    }
+
+    /// Same words the runner treats as "start this alongside" (cute-agent.py PARALLEL_RE).
+    private func isParallel(_ t: String) -> Bool {
+        let l = t.lowercased()
+        return ["also ", "meanwhile", "at the same time", "in parallel", "simultaneously", "in the background",
+                "side by side", "separately", "while you"].contains { l.hasPrefix($0) || l.hasPrefix("and " + $0) }
+            || ["at the same time", "in parallel", "simultaneously", "in the background", "meanwhile"].contains { l.contains($0) }
+    }
+
+    private func agentEvent(_ e: [String: Any]) {
+        guard active else { return }
+        let type = e["type"] as? String ?? ""
+        let worker = e["worker"] as? String ?? "voice"
+        if worker != "voice" { caption.multi = true }
+        switch type {
+        case "step":
+            let cmd = e["cmd"] as? String ?? ""
+            if let s = e["summary"] as? String, !cmd.contains(" look"), !cmd.hasSuffix(" apps") {
+                caption.steps.append(VoiceStep(text: humanStep(s, cmd: cmd), worker: worker))
+            }
+            caption.slow = false
+            lastSpoken = Date()
+            armIdle()
+        case "status":
+            let state = e["state"] as? String ?? ""
+            if state == "thinking" || state == "acting" { caption.busyWorkers.insert(worker) }
+            else if state == "idle" || state == "stopped" { caption.busyWorkers.remove(worker) }
+            // Speak before an action starts: "show me how" instructions, and short progress lines.
+            guard state == "acting", let cmd = e["cmd"] as? String else { break }
+            if cmd.contains(" guide ") {
+                let parts = cmd.components(separatedBy: "\"")
+                if parts.count >= 2, !parts[1].isEmpty { showReply(parts[1], worker: worker); say(parts[1], kind: "question") }
+            } else if Date().timeIntervalSince(taskStarted) > 2, Date().timeIntervalSince(lastSpoken) > 3,
+                      engine?.isSpeaking != true, let line = narration(cmd) {
+                say(line)
+            }
+        case "say":
+            // Shown, not spoken: the final reply ("done") is what gets read aloud, once.
+            if let t = e["text"] as? String, !t.isEmpty { caption.status = String(t.prefix(120)) }
+        case "done":
+            caption.busyWorkers.remove(worker)
+            let others = !caption.busyWorkers.isEmpty   // another parallel task is still going
+            taskRunning = others
+            var t = (e["text"] as? String) ?? ""
+            for p in ["DONE:", "FAILED:"] where t.hasPrefix(p) { t = String(t.dropFirst(p.count)).trimmingCharacters(in: .whitespaces) }
+            caption.status = t
+            if !others { heartbeat?.invalidate() }
+            caption.slow = false
+            if !t.isEmpty {
+                showReply(t, worker: worker)
+                say(t, kind: t.hasSuffix("?") ? "question" : "reply")
+            }
+            awaitingAnswer = t.hasSuffix("?")
+            if !others { caption.heard = "" }
+            caption.mode = others ? .working : .listening
+            lastTurn = Date()
+            armIdle()
+        case "stopped":
+            caption.busyWorkers.remove(worker)
+            taskRunning = !caption.busyWorkers.isEmpty
+            if !taskRunning { heartbeat?.invalidate() }
+        case "error":
+            caption.busyWorkers.remove(worker)
+            taskRunning = !caption.busyWorkers.isEmpty
+            let msg = (e["message"] as? String) ?? (e["text"] as? String) ?? "Something went wrong"
+            caption.status = ""
+            showReply(msg, worker: worker)
+            if !taskRunning { heartbeat?.invalidate(); caption.mode = .listening }
+        default: break
+        }
+    }
+
+    // MARK: Esc Esc = stop
+
+    private func watchEsc() {
+        guard escMonitor == nil else { return }
+        escMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard let self, e.keyCode == 53 else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - self.lastEsc < 1.0 { self.stopAll(reason: "Stopped (Esc Esc)") }
+            self.lastEsc = now
+        }
+    }
+}
+
+private final class SSEDelegate: NSObject, URLSessionDataDelegate {
+    weak var owner: VoiceController?
+    init(_ o: VoiceController) { owner = o }
+    func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) { owner?.sseData(data) }
+    func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let e = error as? URLError, e.code == .cancelled { return }
+        owner?.sseFailed()
+    }
+}
