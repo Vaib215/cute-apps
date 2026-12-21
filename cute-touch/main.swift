@@ -234,7 +234,7 @@ final class AppModel: ObservableObject {
         .tap: GestureAction(kind: .openPanel),
         .doubleTap: GestureAction(kind: .playPause),
         .tripleTap: GestureAction(kind: .screenshotFull),
-        .petClick: GestureAction(kind: .openPanel),
+        .petClick: GestureAction(kind: .voice),
         .petDoubleClick: GestureAction(kind: .none),
         .petHold: GestureAction(kind: .none),
         .hold: GestureAction(kind: .none),
@@ -603,7 +603,8 @@ final class CuteTouchApp: NSObject, NSApplicationDelegate {
     private var keyMonitor: Any?
     private var pausedObserver: AnyCancellable?
     private let voice = VoiceController()
-    private var hud: VoiceHUDPanel!
+    private var hud: VoiceHUDPanel?
+    private var voiceStateSink: AnyCancellable?
 
     func applicationDidFinishLaunching(_ note: Notification) {
         // Single instance: launchd and Launchpad can both start us. A second copy just asks the
@@ -654,7 +655,7 @@ final class CuteTouchApp: NSObject, NSApplicationDelegate {
                 guard let self else { return false }
                 return self.model.action(for: .petDoubleClick).kind != ActionKind.none
             },
-            onHover: { [weak self] on in self?.model.catHovered(on) },
+            onHover: { _ in },   // hovering the pet no longer peeks the app panel
             onSettings: { [weak self] in self?.settings.show() },
             isPaused: { [weak self] in self?.model.paused ?? false },
             onTogglePause: { [weak self] in self?.model.paused.toggle() })
@@ -664,11 +665,30 @@ final class CuteTouchApp: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.cat.model.kind = self.model.pet
         }
-        cat.onMoved = { [weak self] in self?.positionPanel() }
+        cat.onMoved = { [weak self] in self?.positionPanel(); self?.hud?.position() }
 
         // Voice: a HUD at the bottom centre of the screen, toggled by the "Voice command" gesture.
-        hud = VoiceHUDPanel(caption: voice.caption)
-        hud.orderFrontRegardless()
+        // No panel: the pet shows what the voice agent is doing, answers are written on the screen.
+        voiceStateSink = voice.caption.$mode.combineLatest(voice.caption.$isQuestion)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] mode, question in
+                guard let self else { return }
+                let v: PetVoice = switch mode {
+                case .hidden, .stopped: .off
+                case .listening: question ? .asking : .listening
+                case .working: .working
+                case .speaking: .speaking
+                }
+                if self.cat.model.voice != v { self.cat.model.voice = v }
+            }
+        // Clicking the pet now starts voice (it used to open the app panel; the sensor tap still does).
+        if !UserDefaults.standard.bool(forKey: "MigratedPetClickVoice") {
+            UserDefaults.standard.set(true, forKey: "MigratedPetClickVoice")
+            if model.action(for: .petClick).kind == .openPanel { model.assignments[.petClick] = GestureAction(kind: .voice) }
+            if model.action(for: .petDoubleClick).kind == .voice { model.assignments[.petDoubleClick] = GestureAction(kind: .none) }
+        }
+        CapsLockHotkey.shared.onPress = { [weak self] in self?.voice.toggle() }
+        CapsLockHotkey.shared.setEnabled(UserDefaults.standard.object(forKey: "CapsLockVoice") as? Bool ?? false)
         model.onVoice = { [weak self] in self?.voice.toggle() }
         model.voiceActive = { [weak self] in self?.voice.isActive ?? false }
         voice.onBounce = { [weak self] in self?.cat.model.bounce() }
@@ -730,7 +750,7 @@ final class CuteTouchApp: NSObject, NSApplicationDelegate {
                                                object: nil, queue: .main) { [weak self] _ in
             self?.positionPanel()
             self?.cat.position()
-            self?.hud?.position()
+            DispatchQueue.main.async { self?.hud?.position() }
         }
         // Don't burn sensor polls while the machine sleeps.
         let ws = NSWorkspace.shared.notificationCenter

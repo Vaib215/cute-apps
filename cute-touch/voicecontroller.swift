@@ -23,6 +23,14 @@ final class VoiceCaption: ObservableObject {
 final class VoiceController {
     let caption = VoiceCaption()
     private var engine: VoiceEngine?
+    // Gemini Live backend (VoiceBackend = gemini, the default once ~/.config/cute-touch/gemini.key exists).
+    private var gemini: GeminiLive?
+    private var geminiSpeaking = false
+    private var toolsRunning = 0
+    private var useGemini: Bool {
+        let b = UserDefaults.standard.string(forKey: "VoiceBackend")
+        return b == "gemini" || (b == nil && GeminiLive.hasKey)
+    }
     private var events: URLSessionDataTask?
     private var eventsBuffer = Data()
     private var taskRunning = false
@@ -49,8 +57,35 @@ final class VoiceController {
 
     private var replyFade: DispatchWorkItem?
     /// Show the answer on screen; questions stay until answered, answers fade.
-    private func showReply(_ text: String, worker: String = "voice") {
+    /// Write an answer on the screen in an empty spot (cute-desktop tell); "" removes it.
+    private var lastTold = ""
+    private var spokeQuestion = false   // Gemini asked something out loud this turn
+    func tellOnScreen(_ raw: String, worker: String = "voice") {
+        let text = Self.clean(raw)
+        guard text != lastTold else { return }
+        lastTold = text
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: GeminiLive.cutePath)
+        p.arguments = ["tell", text]
+        var env = ProcessInfo.processInfo.environment
+        env["CUTE_DESKTOP_WORKER"] = worker
+        p.environment = env
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+    }
+
+    /// Drop model junk: long hex/id runs ("D137603E13600EBAB…"), stuck to words or not.
+    static func clean(_ s: String) -> String {
+        var t = s.replacingOccurrences(of: #"[0-9A-Fa-f]{16,}"#, with: " ", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"\s{2,}"#, with: " ", options: .regularExpression)
+        return t.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func showReply(_ raw: String, worker: String = "voice") {
+        let text = Self.clean(raw)
         replyFade?.cancel()
+        tellOnScreen(text, worker: worker)
         caption.reply = text
         caption.replyWorker = worker
         caption.isQuestion = text.hasSuffix("?")
@@ -108,7 +143,7 @@ final class VoiceController {
 
     /// Load the voice engine (and the Siri voice, ~2–3 s) ahead of the first command.
     func prewarm() {
-        guard engine == nil else { return }
+        guard engine == nil, !useGemini else { return }
         engine = VoiceEngine(localeIDs: UserDefaults.standard.stringArray(forKey: "VoiceLocales") ?? ["en-IN", "hi-IN"])
         ensureAgent()
     }
@@ -142,6 +177,7 @@ final class VoiceController {
             }
             return
         }
+        if useGemini { startGemini(); return }
         active = true
         caption.heard = ""
         caption.status = ""
@@ -163,7 +199,13 @@ final class VoiceController {
 
     /// Hard stop: agent, speech, drawings, mic.
     func stopAll(reason: String) {
-        post("/stop", nil)
+        if let g = gemini {
+            g.interrupt(); g.stop(); gemini = nil
+            toolsRunning = 0; geminiSpeaking = false
+            _ = try? Process.run(URL(fileURLWithPath: GeminiLive.cutePath), arguments: ["clear"])
+        } else {
+            post("/stop", nil)
+        }
         engine?.stopSpeaking()
         engine?.stop()
         taskRunning = false
@@ -175,6 +217,8 @@ final class VoiceController {
 
     private func endSession(after: TimeInterval) {
         active = false
+        gemini?.stop(); gemini = nil
+        toolsRunning = 0; geminiSpeaking = false
         heartbeat?.invalidate()
         idleTimer?.invalidate()
         if let m = escMonitor { NSEvent.removeMonitor(m); escMonitor = nil }
@@ -194,9 +238,102 @@ final class VoiceController {
     private func armIdle() {
         idleTimer?.invalidate()
         idleTimer = Timer.scheduledTimer(withTimeInterval: awaitingAnswer ? 30 : 10, repeats: false) { [weak self] _ in
-            guard let self, self.active, !self.taskRunning, !(self.engine?.isSpeaking ?? false) else { self?.armIdle(); return }
+            guard let self, self.active, !self.taskRunning, !self.geminiSpeaking, !(self.engine?.isSpeaking ?? false) else { self?.armIdle(); return }
             self.finishSoon(after: 0.5)
         }
+    }
+
+    // MARK: Gemini Live
+
+    private func startGemini() {
+        active = true
+        caption.heard = ""
+        caption.status = "Connecting…"
+        caption.steps = []
+        caption.reply = ""
+        caption.isQuestion = false
+        caption.multi = false
+        caption.busyWorkers = []
+        caption.mode = .listening
+        awaitingAnswer = false
+        watchEsc()
+        let g = GeminiLive()
+        gemini = g
+        g.onReady = { [weak self] in self?.caption.status = "" }
+        g.onUserStart = { [weak self] in
+            guard let self, self.active else { return }
+            self.onBounce?()
+            self.replyFade?.cancel()
+            if self.caption.isQuestion { self.tellOnScreen("") }   // they're answering it
+            self.lastTold = ""
+            if self.toolsRunning == 0 { self.caption.steps = [] }
+            self.caption.reply = ""
+            self.caption.isQuestion = false
+            self.awaitingAnswer = false
+            self.armIdle()
+        }
+        g.onUserText = { [weak self] t in
+            guard let self, self.active else { return }
+            let norm = t.lowercased().trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
+            if ["stop", "stop it", "stop stop", "ruko", "cancel"].contains(norm) { self.stopAll(reason: "Stopped"); return }
+            self.caption.heard = t
+            self.armIdle()
+        }
+        g.onToolStart = { [weak self] _ in
+            guard let self, self.active else { return }
+            self.toolsRunning += 1
+            self.taskRunning = true
+            self.caption.busyWorkers = ["voice"]
+            self.caption.slow = false
+            self.caption.mode = .working
+            self.armIdle()
+        }
+        g.onToolEnd = { [weak self] in
+            guard let self else { return }
+            self.toolsRunning = max(0, self.toolsRunning - 1)
+            self.taskRunning = self.toolsRunning > 0
+            if !self.taskRunning { self.caption.busyWorkers = [] }
+            self.armIdle()
+        }
+        g.onStep = { [weak self] s in self?.caption.steps.append(VoiceStep(text: s, worker: "voice")) }
+        g.onShow = { [weak self] text in
+            guard let self, self.active else { return }
+            self.showReply(text)
+            self.awaitingAnswer = text.hasSuffix("?")
+            self.armIdle()
+        }
+        // What Gemini says is heard, not written: only show() answers go on screen (its live
+        // transcript also carries junk like ids).
+        g.onSpeech = { [weak self] s in self?.spokeQuestion = s.hasSuffix("?") }
+        g.onSpeaking = { [weak self] on in
+            guard let self, self.active else { return }
+            self.geminiSpeaking = on
+            self.caption.mode = on ? .speaking : (self.taskRunning ? .working : .listening)
+            self.armIdle()
+        }
+        g.onTurnComplete = { [weak self] in
+            guard let self, self.active else { return }
+            if self.toolsRunning == 0 {
+                self.taskRunning = false
+                self.caption.busyWorkers = []
+                if !self.geminiSpeaking { self.caption.mode = .listening }
+            }
+            if !self.caption.reply.isEmpty { self.showReply(self.caption.reply) }   // fades unless it's a question
+            self.awaitingAnswer = self.caption.isQuestion || self.spokeQuestion
+            self.spokeQuestion = false
+            self.lastTurn = Date()
+            self.armIdle()
+        }
+        g.onError = { [weak self] msg in
+            guard let self, self.active else { return }
+            self.showReply(msg)
+            self.finishSoon(after: 6)
+        }
+        do { try g.start() } catch {
+            showReply(error.localizedDescription)
+            finishSoon(after: 6)
+        }
+        armIdle()
     }
 
     // MARK: voice events

@@ -70,6 +70,12 @@ struct SettingsView: View {
                     }
                 }
                 Toggle("Click sound", isOn: $model.feedbackSound)
+                Toggle(isOn: Binding(
+                    get: { UserDefaults.standard.object(forKey: "CapsLockVoice") as? Bool ?? false },
+                    set: { UserDefaults.standard.set($0, forKey: "CapsLockVoice"); CapsLockHotkey.shared.setEnabled($0); model.objectWillChange.send() })) {
+                    Text("Caps Lock starts voice")
+                    Text("Caps Lock stops typing capitals and becomes the voice key.").font(.caption).foregroundStyle(.secondary)
+                }
             }
 
             Section {

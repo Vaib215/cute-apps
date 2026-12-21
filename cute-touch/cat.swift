@@ -12,8 +12,12 @@ enum PetKind: String, CaseIterable, Identifiable {
     var title: String { rawValue.capitalized }
 }
 
+/// What the voice agent is doing, shown by the pet itself (no text).
+enum PetVoice { case off, listening, asking, working, speaking }
+
 final class PetModel: ObservableObject {
     @Published var kind: PetKind = .cat
+    @Published var voice: PetVoice = .off
     @Published var alert = false
     @Published var asleep = false
     @Published var hop = false
@@ -172,9 +176,30 @@ struct PetFace: View {
     @State private var blink = false
     @State private var zFloat = false
 
+    /// Listening/asking: pink glow; working: blue; speaking: purple.
+    private var glow: Color? {
+        switch cat.voice {
+        case .off: nil
+        case .listening, .asking: Color(red: 1, green: 0.36, blue: 0.56)
+        case .working: Color(red: 0.36, green: 0.62, blue: 1)
+        case .speaking: Color(red: 0.72, green: 0.5, blue: 1)
+        }
+    }
+
     var body: some View {
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: cat.voice == .off)) { tl in
+            face(tl.date.timeIntervalSinceReferenceDate)
+        }
+    }
+
+    @ViewBuilder func face(_ t: Double) -> some View {
         let kind = cat.kind
-        let eyesClosed = blink || cat.asleep
+        let eyesClosed = (blink && cat.voice == .off) || cat.asleep
+        let listening = cat.voice == .listening || cat.voice == .asking
+        // Working: eyes glance left and right. Speaking: a small talking bob.
+        let gaze: CGFloat = cat.voice == .working ? CGFloat(sin(t * 2.6)) * 1.3 : 0
+        let talk: CGFloat = cat.voice == .speaking ? CGFloat(abs(sin(t * 9))) * 0.06 : 0
+        let pulse = 0.55 + 0.45 * (sin(t * (cat.voice == .working ? 5 : 3)) + 1) / 2
         ZStack(alignment: .topLeading) {
             Canvas { ctx, _ in
                 kind.draw(ctx)
@@ -190,7 +215,8 @@ struct PetFace: View {
                         Circle().fill(.white).frame(width: 1.9, height: 1.9).offset(x: 0.8, y: 0.9)
                         Circle().fill(.white.opacity(0.8)).frame(width: 0.9, height: 0.9).offset(x: 2.9, y: 3.4)
                     }
-                    .scaleEffect(x: cat.alert ? 1.15 : 1, y: eyesClosed ? 0.2 : (cat.alert ? 1.15 : 1))
+                    .scaleEffect(x: cat.alert || listening ? 1.15 : 1, y: eyesClosed ? 0.2 : (cat.alert || listening ? 1.15 : 1))
+                    .offset(x: gaze)
                     .opacity(eyesClosed ? 0 : 1)
                     Path { p in
                         p.move(to: CGPoint(x: 0.3, y: 1.6))
@@ -217,6 +243,9 @@ struct PetFace: View {
         }
         .frame(width: 30, height: 24)
         .shadow(color: .black.opacity(0.35), radius: 1, y: 0.5)
+        .shadow(color: (glow ?? .clear).opacity(glow == nil ? 0 : pulse), radius: 3.5)
+        .shadow(color: (glow ?? .clear).opacity(glow == nil ? 0 : pulse * 0.7), radius: 1.5)
+        .scaleEffect(x: 1, y: 1 + talk, anchor: .bottom)
         .opacity(cat.asleep ? 0.85 : 1)
         .scaleEffect(x: cat.hop ? 0.92 : 1, y: cat.hop ? 1.12 : 1, anchor: .bottom)   // squash-stretch hop
         .animation(.easeInOut(duration: 0.12), value: blink)

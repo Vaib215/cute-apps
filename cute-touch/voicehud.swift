@@ -1,5 +1,5 @@
-// The voice HUD: a glass panel at the bottom centre of the screen that shows what you said,
-// what the agent is doing, and its reply (which fades; questions stay until answered).
+// The voice card: a small glass card hanging under the menu-bar pet that shows what you said or the
+// current step, and the reply (which fades; questions stay until answered).
 import AppKit
 import SwiftUI
 
@@ -16,97 +16,68 @@ func workerColor(_ w: String) -> Color {
 struct VoiceHUDView: View {
     @ObservedObject var caption: VoiceCaption
 
+    /// The window is a fixed transparent area under the pet; the card hangs from its top and grows down.
+    static let size = CGSize(width: 400, height: 300)
+
     var body: some View {
-        VStack {
-            Spacer(minLength: 0)
+        VStack(spacing: 0) {
             if caption.mode != .hidden {
-                card
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                card.transition(.move(edge: .top).combined(with: .opacity))
             }
+            Spacer(minLength: 0)
         }
         .frame(width: VoiceHUDView.size.width, height: VoiceHUDView.size.height)
-        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: caption.mode)
+        .animation(.spring(response: 0.3, dampingFraction: 0.85), value: caption.mode)
         .animation(.easeOut(duration: 0.2), value: caption.steps)
-        .animation(.easeOut(duration: 0.25), value: caption.reply)
+        .animation(.easeOut(duration: 0.2), value: caption.reply)
+        .animation(.easeOut(duration: 0.2), value: caption.heard)
     }
 
-    static let size = CGSize(width: 600, height: 420)
+    /// One line under the orb: what you said while it listens, else the latest step, else the state.
+    private var line: String {
+        if !caption.status.isEmpty, caption.mode != .working { return caption.status }
+        if caption.mode == .working, let s = caption.steps.last { return s.text }
+        if !caption.heard.isEmpty { return caption.heard }
+        return title
+    }
 
     var card: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            header
-            if !caption.heard.isEmpty {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text("You").font(.system(size: 12, weight: .bold)).foregroundStyle(.secondary)
-                    Text(caption.heard).font(.system(size: 16, weight: .medium)).lineLimit(3)
-                }
-            }
-            if !caption.steps.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    let shown = Array(caption.steps.suffix(caption.multi ? 5 : 4))
-                    ForEach(Array(shown.enumerated()), id: \.offset) { i, s in
-                        // The newest step of each running worker is "in progress".
-                        let live = caption.busyWorkers.contains(s.worker) && caption.mode != .stopped
-                            && !shown[(i + 1)...].contains { $0.worker == s.worker }
-                        HStack(spacing: 8) {
-                            Image(systemName: live ? "ellipsis.circle" : "checkmark.circle.fill")
-                                .foregroundStyle(live ? workerColor(s.worker) : (caption.multi ? workerColor(s.worker).opacity(0.8) : .green.opacity(0.85)))
-                                .symbolEffect(.pulse, isActive: live)
-                            Text(s.text).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                    }
-                }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 9) {
+                Orb(mode: caption.mode, size: 0.75)
+                Text(line)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(caption.mode == .working ? .secondary : .primary)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             if !caption.reply.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        if caption.multi { Circle().fill(workerColor(caption.replyWorker)).frame(width: 9, height: 9) }
-                        Text(caption.reply)
-                        .font(.system(size: 18, weight: .semibold))
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    if caption.multi { Circle().fill(workerColor(caption.replyWorker)).frame(width: 8, height: 8) }
+                    Text(caption.reply)
+                        .font(.system(size: 15, weight: .semibold))
                         .fixedSize(horizontal: false, vertical: true)
-                        .lineLimit(8)
-                    }
+                        .lineLimit(7)
                     if caption.isQuestion {
-                        Label("Answer by voice", systemImage: "mic.fill")
-                            .font(.system(size: 12, weight: .medium)).foregroundStyle(hudPink)
+                        Image(systemName: "mic.fill").font(.system(size: 11)).foregroundStyle(hudPink)
                     }
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 14).fill(.white.opacity(0.07)))
             }
         }
-        .padding(18)
-        .frame(width: 560, alignment: .leading)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24))
-        .background(RoundedRectangle(cornerRadius: 24).fill(.black.opacity(0.55)))
-        .overlay(RoundedRectangle(cornerRadius: 24).stroke(hudPink.opacity(0.45), lineWidth: 1))
-        .shadow(color: .black.opacity(0.35), radius: 24, y: 10)
+        .padding(.horizontal, 14).padding(.vertical, 11)
+        .frame(width: 340, alignment: .leading)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+        .background(RoundedRectangle(cornerRadius: 18).fill(.black.opacity(0.5)))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(hudPink.opacity(0.35), lineWidth: 1))
+        .shadow(color: .black.opacity(0.3), radius: 14, y: 6)
         .environment(\.colorScheme, .dark)
-        .padding(.bottom, 18)
-    }
-
-    var header: some View {
-        HStack(spacing: 10) {
-            Orb(mode: caption.mode)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.system(size: 14, weight: .bold))
-                if !caption.status.isEmpty {
-                    Text(caption.status).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
-                }
-            }
-            Spacer()
-            if caption.mode == .working || caption.mode == .listening || caption.mode == .speaking {
-                Text("say \u{201C}stop\u{201D} or esc esc").font(.system(size: 11)).foregroundStyle(.tertiary)
-            }
-        }
+        .padding(.top, 6)
     }
 
     var title: String {
         switch caption.mode {
-        case .listening: caption.isQuestion ? "Needs your answer" : "Listening"
-        case .working:
-            caption.busyWorkers.count > 1 ? "Working on \(caption.busyWorkers.count) tasks" : (caption.slow ? "Still working…" : "Working")
+        case .listening: caption.isQuestion ? "Your answer?" : "Listening…"
+        case .working: caption.busyWorkers.count > 1 ? "Working on \(caption.busyWorkers.count) tasks" : (caption.slow ? "Still working…" : "Working…")
         case .speaking: "Speaking"
         case .stopped: "Stopped"
         case .hidden: ""
@@ -117,6 +88,7 @@ struct VoiceHUDView: View {
 /// A soft glowing orb that breathes with the state.
 struct Orb: View {
     var mode: VoiceCaption.Mode
+    var size: CGFloat = 1
     var body: some View {
         TimelineView(.animation) { t in
             let p = (sin(t.date.timeIntervalSinceReferenceDate * (mode == .working ? 5 : 3)) + 1) / 2
@@ -127,6 +99,8 @@ struct Orb: View {
                 Image(systemName: icon).font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
             }
             .frame(width: 36, height: 36)
+            .scaleEffect(size)
+            .frame(width: 36 * size, height: 36 * size)
         }
     }
     var color: Color {
@@ -164,8 +138,11 @@ func humanStep(_ summary: String, cmd: String) -> String {
     return s.prefix(1).uppercased() + s.dropFirst()
 }
 
-/// A click-through panel at the bottom centre (only the stop button takes the mouse).
+/// A click-through panel hanging under the pet (the card sits at its top).
 final class VoiceHUDPanel: NSPanel {
+    /// The pet's window frame; the card hangs just below it.
+    var anchor: () -> NSRect? = { nil }
+
     init(caption: VoiceCaption) {
         super.init(contentRect: NSRect(origin: .zero, size: VoiceHUDView.size),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -175,15 +152,17 @@ final class VoiceHUDPanel: NSPanel {
         level = .statusBar
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         ignoresMouseEvents = true
+        sharingType = UserDefaults.standard.bool(forKey: "ShowInRecordings") ? .readOnly : .none
         contentView = NSHostingView(rootView: VoiceHUDView(caption: caption))
         position()
     }
     override var canBecomeKey: Bool { false }
 
     func position() {
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
-        let v = screen.visibleFrame
-        setFrame(NSRect(x: v.midX - VoiceHUDView.size.width / 2, y: v.minY, width: VoiceHUDView.size.width,
-                        height: VoiceHUDView.size.height), display: true)
+        guard let screen = NSScreen.screens.first else { return }
+        let size = VoiceHUDView.size
+        let a = anchor() ?? NSRect(x: screen.frame.midX, y: screen.frame.maxY - 26, width: 0, height: 26)
+        let x = min(max(a.midX - size.width / 2, screen.frame.minX), screen.frame.maxX - size.width)
+        setFrame(NSRect(x: x, y: a.minY - size.height, width: size.width, height: size.height), display: true)
     }
 }
