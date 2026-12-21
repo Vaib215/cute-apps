@@ -147,6 +147,9 @@ final class GeminiLive {
     line that proves it in proof.
     - Steps you can already see can go in one command joined with "then", e.g. "click 5 then type 7 \\"hi\\" press return".
     - Use the see tool when you need to look at the screen as a picture (images, colours, layout, apps whose look is nearly empty).
+    - "Here", "this app", "where my cursor is": the app the user has in front; run look (it follows the front app).
+    - Speech may mishear app names ("D3 code" is "T3 Code"). If a named app isn't found, run apps and use the \
+    closest running app's name.
     - Battery, volume, Wi-Fi and the time: "look menubar".
     - Writing something new (a note, a document): make a new one first (key cmd+n) and type there; never type over \
     existing content unless asked.
