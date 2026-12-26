@@ -174,7 +174,6 @@ private extension PetKind {
 struct PetFace: View {
     @ObservedObject var cat: PetModel
     @State private var blink = false
-    @State private var zFloat = false
 
     /// Listening/asking: pink glow; working: blue; speaking: purple.
     private var glow: Color? {
@@ -230,16 +229,7 @@ struct PetFace: View {
                 .position(x: cx, y: kind.eyeY)
             }
 
-            if cat.asleep {
-                Text("z")
-                    .font(.system(size: 7, weight: .heavy, design: .rounded))
-                    .foregroundStyle(Pal.cream)
-                    .shadow(color: Pal.ink, radius: 0.6)
-                    .position(x: 29, y: zFloat ? 1 : 4)
-                    .opacity(zFloat ? 0.3 : 1)
-                    .onAppear { withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) { zFloat = true } }
-                    .onDisappear { zFloat = false }
-            }
+            if cat.asleep { SleepZ().position(x: 29, y: 4) }
         }
         .frame(width: 30, height: 24)
         .shadow(color: .black.opacity(0.35), radius: 1, y: 0.5)
@@ -258,6 +248,41 @@ struct PetFace: View {
                 try? await Task.sleep(for: .milliseconds(130))
                 blink = false
             }
+        }
+    }
+}
+
+/// The sleeping pet's floating "z". Core Animation moves it, so the app can sleep too: a SwiftUI
+/// repeatForever animation would redraw the pet on every screen refresh, all night long.
+private struct SleepZ: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { FloatingView(rootView: AnyView(
+        Text("z")
+            .font(.system(size: 7, weight: .heavy, design: .rounded))
+            .foregroundStyle(Pal.cream)
+            .shadow(color: Pal.ink, radius: 0.6))) }
+    func updateNSView(_ view: NSView, context: Context) {}
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? { nsView.fittingSize }
+
+    private final class FloatingView: NSHostingView<AnyView> {
+        // Layers lose their animations when they leave a window, so start it on every arrival.
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+            wantsLayer = true
+            let rise = CABasicAnimation(keyPath: "transform.translation.y")
+            rise.fromValue = 0
+            rise.toValue = 3   // up: this layer's y axis points up
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 1
+            fade.toValue = 0.3
+            let float = CAAnimationGroup()
+            float.animations = [rise, fade]
+            float.duration = 1.4
+            float.autoreverses = true
+            float.repeatCount = .infinity
+            float.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            float.isRemovedOnCompletion = false
+            layer?.add(float, forKey: "float")
         }
     }
 }
