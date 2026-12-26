@@ -137,8 +137,10 @@ final class VoiceEngine: @unchecked Sendable {
         guard !trimmed.isEmpty else { return }
         stopSpeaking()
         let useSystem = Self.useSystemVoice
-        let choice = Self.voiceChoice(for: trimmed)
-        Self.log("tts: \(useSystem ? "system voice (NSSpeechSynthesizer)" : "AVSpeech \(choice.voice?.identifier ?? "default") (\(choice.reason))")")
+        if Self.debug {   // voiceChoice lists every installed voice (~0.1 s): only look it up when it is logged
+            let choice = Self.voiceChoice(for: trimmed)
+            Self.log("tts: \(useSystem ? "system voice (NSSpeechSynthesizer)" : "AVSpeech \(choice.voice?.identifier ?? "default") (\(choice.reason))")")
+        }
 
         let words = Self.echoWords(trimmed)
         let stops = Self.stopWordsIn(trimmed)
@@ -298,7 +300,21 @@ final class VoiceEngine: @unchecked Sendable {
         /// mic engine runs, not at all), and must never be mistaken for a later request's.
         private final class Request: NSObject, NSSpeechSynthesizerDelegate {
             var done = false
-            func speechSynthesizer(_ sender: NSSpeechSynthesizer, didFinishSpeaking finishedSpeaking: Bool) { done = true }
+            private let doneSignal = DispatchSemaphore(value: 0)
+            func speechSynthesizer(_ sender: NSSpeechSynthesizer, didFinishSpeaking finishedSpeaking: Bool) {
+                done = true
+                doneSignal.signal()
+            }
+
+            /// Sleep up to 10 ms, less if the callback arrives. It is always delivered on the main thread, so
+            /// only there must the run loop be pumped; on a queue's thread run() returns at once and would spin.
+            func waitBriefly() {
+                if Thread.isMainThread {
+                    RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+                } else {
+                    _ = doneSignal.wait(timeout: .now() + 0.01)
+                }
+            }
         }
         private var retired: [(NSSpeechSynthesizer, Request)] = []   // stopped ones, kept until their callback
 
@@ -327,7 +343,7 @@ final class VoiceEngine: @unchecked Sendable {
             var stable = false
             while !finished && Date() < deadline {
                 if cancelled() { return nil }
-                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+                req.waitBriefly()
                 let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
                 if size > 0 && firstSize < 0 { firstSize = size }
                 if size != lastSize { lastSize = size; stableSince = Date() }
