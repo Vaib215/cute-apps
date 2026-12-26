@@ -43,6 +43,7 @@ final class GeminiLive {
     private var wasReady = false                 // there has been a session
     private var awaySince: Date?                 // no session since then; nil also once given up
     private var tries = 0
+    private var trouble = "couldn't connect"     // the latest reason, for the user
     private var greeting = ""                    // what was on screen when the user started
     // What to send as soon as there's a session. Only things never sent before: hearing a command
     // twice ("send it") would be worse than missing a word.
@@ -86,7 +87,7 @@ final class GeminiLive {
         }
         let now = Date()
         lock.lock(); awaySince = now; lock.unlock()
-        giveUpLater(since: now, "couldn't connect")
+        giveUpLater(since: now)
         netQ.async { [weak self] in self?.connect() }
     }
 
@@ -128,19 +129,20 @@ final class GeminiLive {
         let now = Date(), newlyAway = awaySince == nil
         if newlyAway { awaySince = now }
         tries += 1
+        trouble = why
         let n = tries
         if n > limit { awaySince = nil }   // giving up
         lock.unlock()
         old.cancel(with: .goingAway, reason: nil)
         guard n <= limit else { main { self.onError?("Gemini: \(why)") }; return }
-        if newlyAway { giveUpLater(since: now, why) }
+        if newlyAway { giveUpLater(since: now) }
         let wait = n == 1 ? 0 : min(2, 0.25 * pow(2, Double(n - 2)))   // at once, then 0.25, 0.5, 1, 2, 2… s
         Self.trace("reconnecting in \(wait) s (\(why))")
         netQ.asyncAfter(deadline: .now() + wait) { [weak self] in self?.connect() }
     }
 
     /// Still no session after a while, whatever the tries are doing: tell the user.
-    private func giveUpLater(since: Date, _ why: String) {
+    private func giveUpLater(since: Date) {
         netQ.asyncAfter(deadline: .now() + Self.patience) { [weak self] in
             guard let self else { return }
             self.lock.lock()
@@ -148,6 +150,7 @@ final class GeminiLive {
             let task = self.ws
             self.ws = nil
             self.awaySince = nil
+            let why = self.trouble
             self.lock.unlock()
             task?.cancel()
             self.main { self.onError?("Gemini: \(why)") }
@@ -205,7 +208,7 @@ final class GeminiLive {
         ws = nil
         waiting = []; waitingAudio = []; waitingSize = 0
         lock.unlock()
-        task?.cancel()   // not cancel(with:): on a slow line that first sends all the audio still queued
+        task?.cancel(with: .goingAway, reason: nil)
         hands.stop()
         worker.stop()
         player?.stop()
