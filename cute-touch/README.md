@@ -62,19 +62,27 @@ drops, and the pattern of covers becomes a gesture. Gestures need nothing else: 
 - Set any gesture to **Voice command** (double-clicking the pet is a good one), then just say what you
   want: *"turn on dark mode"*, *"message Sam on WhatsApp that I'm running late"*, *"what's using my
   CPU?"*, *"show me where the Bluetooth settings are"*.
-- It operates your apps while you watch: a pink cursor glides to what it clicks, and the keys it presses
-  and the text it types show on screen.
-- A panel at the bottom of the screen shows what you said, each step as it happens, and the answer,
-  which fades away. Only questions are spoken (in the Siri voice), and you answer them out loud.
+- **You keep your Mac.** It works in the background: clicks and keys go straight to the window they're meant for, so your
+  pointer, your keyboard and the app you're in stay yours. Say "open…" or "show me…" and it brings the app forward.
+- **It knows what you're looking at** when you start talking, so "reply to this" just works, and it can act right away.
+- **Say it or type it.** ⇧ Caps Lock (or "Type a request…" in the pet's menu) opens a small field instead of the mic.
+- **Every click is sent once.** If it can't tell whether something worked, it looks; it never presses Send, Pay or
+  Generate again by itself.
+- **It asks before what you didn't ask for.** Sending, deleting and generating need your words to have asked for it; paying always
+  needs a separate yes. This is checked by the app, not left to the model. Password managers are off limits.
+- **"Done" needs proof.** A result is only shown when a line on the screen backs it up.
+- The pet shows whether it's listening, working or speaking, and answers are written in an empty spot on your screen. Only questions
+  are spoken, and you answer them out loud.
 - **Interrupt any time:** speak while it works to change the plan, or say *"stop"* (or press Esc
   twice) to stop it.
-- **Several things at once:** start with *"also…"* or *"meanwhile…"* while a task is running and a
+- **Several things at once** (Claude Code): start with *"also…"* or *"meanwhile…"* while a task is running and a
   second one runs alongside it, with its own cursor colour.
 - Follow-ups keep the conversation going: *"yes, send it"*, *"the second one"*.
-- It asks before sending, deleting or paying for anything you didn't clearly ask for.
-- Under the hood: [Claude Code](https://claude.com/claude-code) with Claude Haiku, driving your apps
-  through [cute-desktop](https://github.com/Vaib215/skills/tree/main/cute-desktop), a fast computer-use
-  tool built for this. It reads apps through Accessibility, and takes a screenshot when it needs to see.
+- **Two minds:** Google's Gemini Live hears you in real time, talks, and does one-step things itself. Anything bigger goes to Claude
+  Sonnet 5.6 through your own [Claude Code](https://claude.com/claude-code), which is better at using apps. Both work through
+  [cute-desktop](https://github.com/Vaib215/skills/tree/main/cute-desktop) and the same checks in the app.
+- Without Claude Code, Gemini does it all; without a Gemini key (`~/.config/cute-touch/gemini.key`), Claude Haiku does, and there the
+  checks are instructions to the model. `defaults write com.vaib215.cutetouch WorkerModel <model|none>` changes or turns off the partner.
 
 **Settings**
 - **Open at login** (on by default; it shows up under Login Items in System Settings).
@@ -94,6 +102,14 @@ drops, and the pattern of covers becomes a gesture. Gestures need nothing else: 
   Terminal), and the Xcode command line tools (`xcode-select --install`, for `python3`). The Mac's
   system voice sets how it sounds: pick a Siri voice in System Settings → Accessibility → Read & Speak.
 
+## Tests
+
+```sh
+swiftc -parse-as-library brain.swift tests/braintest.swift -o build/braintest && build/braintest   # the safety rules
+tests/bench.py <folder with "Cute Fixture.app"> now=<folder with ask and Contents/Helpers/cute-desktop>   # real requests, against
+                                                    # the fixture app from skills/cute-desktop/tests
+```
+
 ## Permissions
 
 - **Screen Recording:** for window previews, the full-screen screenshot action, and voice commands
@@ -102,7 +118,10 @@ drops, and the pattern of covers becomes a gesture. Gestures need nothing else: 
   commands (to read and use your apps).
 - **Microphone and Speech Recognition:** only for voice commands, and only while a voice session is
   open. Speech is turned into text on your Mac.
-- Without voice commands there's no network access and nothing leaves your Mac. With them, what you
+- **With Gemini,** your voice goes to Google while the mic is on, along with the text of the window in front when you start, the
+  text of the windows it works in, and a screenshot when it needs to see one. There is no video of your screen. Google's terms for
+  your API key apply. Tasks handed to Claude Sonnet send the task and the windows it works in to Anthropic, through your Claude Code account.
+- Without voice commands there's no network access and nothing leaves your Mac. With Claude Code, what you
   say (as text) and what the agent reads on screen go to Anthropic through your own Claude Code
   account, like any Claude Code session. A log of each voice session stays on your Mac in
   `~/Library/Logs/Cute Touch/voice`.

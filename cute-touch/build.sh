@@ -7,7 +7,7 @@ set -e
 cd "${0:A:h}"
 NAME="Cute Touch"
 ID=com.vaib215.cutetouch
-VERSION=1.2
+VERSION=1.4
 DEST="/Applications/$NAME.app"
 # A stable signing identity keeps macOS permissions (Screen Recording, Accessibility) across
 # rebuilds; ad-hoc signatures change every build. Create one with tools/make-signing-cert.sh.
@@ -88,7 +88,7 @@ elif [[ -z "$CD_SRC" ]]; then
 fi
 mkdir -p "$APP/Contents/Helpers" "$APP/Contents/Resources/agent"
 swiftc -O -swift-version 5 "$CD_SRC"/*.swift -o "$APP/Contents/Helpers/cute-desktop"
-cp agent/cute-agent.py agent/cute-see-mcp.py agent/CLAUDE.md "$APP/Contents/Resources/agent/"
+cp agent/relay-mcp.py agent/cute-agent.py agent/cute-see-mcp.py agent/CLAUDE.md "$APP/Contents/Resources/agent/"
 
 sign() {  # the helper first: an app with unsigned code inside doesn't verify
     codesign --force --sign "$1" "$APP/Contents/Helpers/cute-desktop"
@@ -121,8 +121,25 @@ if [[ -f ~/Library/LaunchAgents/$ID.plist ]]; then
     launchctl bootout gui/$(id -u)/$ID 2>/dev/null || true
     rm -f ~/Library/LaunchAgents/$ID.plist
 fi
+# launchd keeps the old build's signature for as long as the login job is loaded, then refuses the new one.
+launchctl bootout gui/$(id -u)/$ID.login 2>/dev/null || true
 pkill -x CuteTouch 2>/dev/null || true
+pkill -f "Cute Touch.app/Contents/Resources/agent/cute-agent.py" 2>/dev/null || true   # or the old runner keeps answering
 rm -rf "$DEST"
 mv "$APP" "$DEST"
-# Restart through the login agent if it's registered, otherwise just launch in the background.
-launchctl kickstart -k gui/$(id -u)/$ID.login 2>/dev/null || open -a "$DEST" --args --background
+# Not through the login agent: launchd refuses a build it hasn't registered yet. The app registers itself again.
+open -g -a "$DEST" --args --background
+# That doesn't always take the first time: without this check, "Open at login" silently stops working.
+JOB=gui/$(id -u)/$ID.login
+for try in 1 2 3; do
+    sleep 6
+    launchctl print $JOB 2>/dev/null | grep -q "needs LWCR update" || break
+    pkill -x CuteTouch 2>/dev/null || true
+    launchctl bootout $JOB 2>/dev/null || true
+    sleep 1
+    defaults delete $ID LoginItemBuild 2>/dev/null || true
+    open -g -a "$DEST" --args --background
+done
+if launchctl print $JOB 2>/dev/null | grep -q "needs LWCR update"; then
+    echo "note: the login item didn't refresh; switch Open at login off and on in Settings." >&2
+fi

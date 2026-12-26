@@ -1,0 +1,10 @@
+<!doctype html><meta charset=utf-8><title>feed</title><style>body{font:16px system-ui;margin:0 auto;max-width:560px}article{border-bottom:1px solid #ccc;padding:20px;min-height:260px}nav{position:sticky;top:0;background:#fff;padding:12px;border-bottom:1px solid #ccc}</style>
+<nav><a href="#">Home</a> <a href="#">Explore</a> <button>More</button></nav><h1>Ravi Test</h1><main id=m></main>
+<script>
+// Like a social profile: ten posts, some liked already, two reposted from someone else. The title says what was pressed.
+const P=[["Ravi Test","First post",0],["Ravi Test","Second thoughts",1],["Asha Other","Reposted: lunch",0],["Ravi Test","It got faster",0],["Ravi Test","Working hard",0],["Ravi Test","A quiet week",1],["Asha Other","Reposted: dinner",0],["Ravi Test","New video is out",0],["Ravi Test","Thanks for 1k",0],["Ravi Test","Goodnight",1]];
+const was=P.map(p=>p[2]);let n=0;
+function show(){document.title="liked "+P.map((p,i)=>p[2]?i:"").filter(x=>x!=="").join(",")+" presses "+n+" end"}
+P.forEach((p,i)=>{const a=document.createElement("article");a.innerHTML=`<b>${p[0]}</b><p>${p[1]}</p><button>Reply</button> <button>Repost</button> `;const b=document.createElement("button");
+const l=()=>{b.textContent=p[2]?"♥":"♡";b.setAttribute("aria-label",(3+i+p[2])+" Likes. "+(p[2]?"Liked":"Like"))};b.onclick=()=>{p[2]^=1;n++;l();show()};l();a.append(b);m.append(a)});show();
+</script>

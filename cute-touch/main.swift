@@ -604,6 +604,11 @@ final class CuteTouchApp: NSObject, NSApplicationDelegate {
     private var pausedObserver: AnyCancellable?
     private let voice = VoiceController()
     private var hud: VoiceHUDPanel?
+    private lazy var askBar: AskBar = {
+        let b = AskBar { [weak self] t in self?.voice.ask(t) }
+        b.anchor = { [weak self] in self?.cat?.frame }
+        return b
+    }()
     private var voiceStateSink: AnyCancellable?
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -656,6 +661,7 @@ final class CuteTouchApp: NSObject, NSApplicationDelegate {
                 return self.model.action(for: .petDoubleClick).kind != ActionKind.none
             },
             onHover: { _ in },   // hovering the pet no longer peeks the app panel
+            onAsk: { [weak self] in self?.askBar.toggle() },
             onSettings: { [weak self] in self?.settings.show() },
             isPaused: { [weak self] in self?.model.paused ?? false },
             onTogglePause: { [weak self] in self?.model.paused.toggle() })
@@ -688,6 +694,7 @@ final class CuteTouchApp: NSObject, NSApplicationDelegate {
             if model.action(for: .petDoubleClick).kind == .voice { model.assignments[.petDoubleClick] = GestureAction(kind: .none) }
         }
         CapsLockHotkey.shared.onPress = { [weak self] in self?.voice.toggle() }
+        CapsLockHotkey.shared.onShiftPress = { [weak self] in self?.askBar.toggle() }
         CapsLockHotkey.shared.setEnabled(UserDefaults.standard.object(forKey: "CapsLockVoice") as? Bool ?? false)
         model.onVoice = { [weak self] in self?.voice.toggle() }
         model.voiceActive = { [weak self] in self?.voice.isActive ?? false }
@@ -763,6 +770,7 @@ final class CuteTouchApp: NSObject, NSApplicationDelegate {
         }
 
         LoginItem.enableOnFirstRun()
+        LoginItem.refreshAfterUpdate()
         if wantsSettings { settings.show() } else if !CommandLine.arguments.contains("--background") { model.setExpanded(true) }
     }
 

@@ -2,6 +2,7 @@
 // Gemini operates the Mac through cute-desktop tools, and talks back in its own voice only when it
 // needs to (questions, warnings). Answers go to the panel through the `show` tool; anything Gemini
 // says after a `show` in the same exchange is not played, so it never reads out what's on screen.
+import AppKit
 import AVFoundation
 import Foundation
 
@@ -48,17 +49,68 @@ final class GeminiLive {
     private var userTalking = false
     private var shown = false                    // an answer went to the panel: stay quiet
     private var spoken = ""
-    private var running: Process?
-    // what actually happened this exchange, so "done" can be checked against the screen
-    private var acted = false                    // something was clicked/typed/opened
-    private var evidence = ""                    // screen lines seen since the last action
-    private var lastError: String?               // the last command failed
     private var rejected = 0                     // unproven "done"s sent back this exchange
-    private var sawImage = false                 // looked at a screenshot since the last action
+    private let hands = Hands("voice")           // for the quick things it does itself (used on toolQ)
+    private var brain: Brain { hands.brain }
+    private let worker = TaskWorker.shared       // for everything else
+    private var workerNews = ""                  // what the worker reported, for Gemini's next tool answer
+    private var lastShown = ""
+    private var greeting = ""                    // what was on screen when the user started
 
     // MARK: lifecycle
 
     func start() throws {
+        Self.trace("session start")
+        // The mic first (nothing said is lost), then a look at what's in front while it connects: the
+        // agent knows what "this" is, and can act on its numbers, before the user finishes the sentence.
+        if !textOnly { try startAudio() }
+        setUpWorker()
+        toolQ.async { [weak self] in
+            guard let self else { return }
+            self.greeting = self.hands.whatsInFront()
+            do { try self.connect() } catch { self.main { self.onError?(error.localizedDescription) } }
+        }
+    }
+
+    private func setUpWorker() {
+        hands.onStep = { [weak self] t in self?.main { self?.onStep?(t) } }
+        guard TaskWorker.available else { return }
+        worker.onStart = { [weak self] in self?.onToolStart?("task") }
+        worker.onStep = { [weak self] t in self?.onStep?(t) }
+        worker.onFinish = { [weak self] text, ask in
+            guard let self else { return }
+            self.onToolEnd?()
+            guard !text.isEmpty else { return }
+            if ask {
+                // Gemini has the voice: it asks, and brings the answer back with do_task.
+                self.shown = false
+                self.send(["realtimeInput": ["text": "[From the task worker, not the user. Say this question to the user out loud, in these words, and nothing else. Give their answer to do_task.] \(text)"]])
+            } else {
+                self.workerNews = text
+                self.shown = true
+                self.flushSpeech()
+                self.onShow?(text)
+            }
+        }
+        worker.warmUp()
+    }
+
+    private var reconnects = 0
+    /// Google ends a Live connection after ~10 minutes (goAway first) or it may drop: reconnect,
+    /// resuming the same conversation; the mic keeps running.
+    private func reconnect(_ why: String) {
+        lock.lock(); let wasStopped = stopped; ready = false; lock.unlock()
+        guard !wasStopped else { return }
+        reconnects += 1
+        guard reconnects <= 3 else { main { self.onError?("Gemini: \(why)") }; return }
+        Self.trace("reconnecting (\(why))")
+        let old = ws
+        ws = nil
+        old?.cancel(with: .goingAway, reason: nil)
+        do { try connect() } catch { main { self.onError?("\(error)") } }
+    }
+
+    private func connect() throws {
         let key = ((try? String(contentsOf: Self.keyURL, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { throw VoiceEngine.VoiceError("Add a Gemini API key to ~/.config/cute-touch/gemini.key") }
         var req = URLRequest(url: URL(string: Self.endpoint)!)
@@ -67,9 +119,8 @@ final class GeminiLive {
         task.maximumMessageSize = 32 << 20
         ws = task
         task.resume()
-        receive()
+        receive(task)
         send(setupMessage())
-        if !textOnly { try startAudio() }
     }
 
     /// No mic or speaker: requests come in with sendText (tests, typed requests).
@@ -79,21 +130,26 @@ final class GeminiLive {
     func sendText(_ text: String) {
         newExchange()
         userText = text
+        brain.heard(text, new: true)
+        worker.hands.brain.heard(text, new: true)
         send(["realtimeInput": ["text": text]])
     }
 
     private func newExchange() {
         userText = ""
         shown = false
+        lastShown = ""
         spoken = ""
-        toolQ.async { self.acted = false; self.evidence = ""; self.lastError = nil; self.rejected = 0; self.sawImage = false }
+        toolQ.async { self.brain.newExchange(); self.rejected = 0 }
     }
 
     func stop() {
+        Self.trace("session stop")
         lock.lock(); stopped = true; ready = false; lock.unlock()
         ws?.cancel(with: .goingAway, reason: nil)
         ws = nil
-        if let p = running, p.isRunning { p.terminate() }
+        hands.stop()
+        worker.stop()
         player?.stop()
         engine?.inputNode.removeTap(onBus: 0)
         engine?.stop()
@@ -103,7 +159,8 @@ final class GeminiLive {
 
     /// Stop talking and stop the current step (the user said stop, or pressed Esc twice).
     func interrupt() {
-        if let p = running, p.isRunning { p.terminate() }
+        hands.cancelCurrent()
+        worker.stop()
         flushSpeech()
     }
 
@@ -115,8 +172,8 @@ final class GeminiLive {
         var setup: [String: Any] = [
             "model": "models/\(model)",
             "generationConfig": ["responseModalities": ["AUDIO"]],
-            "systemInstruction": ["parts": [["text": Self.instructions]]],
-            "tools": [["functionDeclarations": Self.tools]],
+            "systemInstruction": ["parts": [["text": (TaskWorker.available ? Self.duo : Self.instructions) + "\n\nNow: " + Date().formatted(date: .complete, time: .shortened) + ". " + greeting]]],
+            "tools": [["functionDeclarations": TaskWorker.available ? Self.tools + Self.duoTools : Self.tools]],
             "inputAudioTranscription": [String: Any](),
             "outputAudioTranscription": [String: Any](),
         ]
@@ -134,46 +191,93 @@ final class GeminiLive {
     - Results and information go on screen with the show tool (a few words, or up to 5 short lines), and then you \
     say nothing. The user reads it.
     - Speak out loud only when you need the user: to ask one short question when something is missing, to get a \
-    yes before sending, deleting or paying, or to warn them something went wrong. Also speak if they ask you to \
+    yes when a step was Held, or to warn them something went wrong. Also speak if they ask you to \
     read or say something. Keep spoken words short, in English.
     - Never mention tools, commands, numbers of elements or how you did it.
 
     How you work:
-    - For a task, keep calling cute_desktop until it is completely done; don't stop after just opening an app.
-    - Never claim something worked because you tried it. Each action prints the screen after it: check that \
-    screen shows the result (the message in the chat, the switch = on, the typed text, the number in the display). \
-    If it doesn't, or it says "nothing on screen changed" or "error", it did not work: look again, retry another \
-    way, or tell the user it didn't work. When you show a finished task, set status "done" and put the screen \
-    line that proves it in proof.
-    - Steps you can already see can go in one command joined with "then", e.g. "click 5 then type 7 \\"hi\\" press return".
-    - Use the see tool when you need to look at the screen as a picture (images, colours, layout, apps whose look is nearly empty).
-    - "Here", "this app", "where my cursor is": the app the user has in front; run look (it follows the front app).
-    - Speech may mishear app names ("D3 code" is "T3 Code"). If a named app isn't found, run apps and use the \
-    closest running app's name.
-    - Battery, volume, Wi-Fi and the time: "look menubar".
+    - The user names an app? Your first command is always: open "<that app>". It finds the app, opens it if needed and prints \
+    its window. They mean what's in front of them ("this", "here", "reply")? First: look --app front. Never act before one of these.
+    - For a task, keep going until it is completely done; don't stop after just opening an app.
+    - You work in the background: the user keeps their pointer, keyboard and app. When they want to see something, or \
+    ask you to open it for them, use "open <app> --front".
+    - Every action is sent exactly once, and the first line says how it went:
+        done: it worked, or the screen changed. Check on the printed screen that it's the change you wanted.
+        not sent: nothing happened. Fix it and try again; the screen printed below it has the new numbers.
+        unsure: it was sent, but nothing shows it worked. Look before anything else. Don't repeat it, above all not \
+    a send, pay, delete or generate: it may have worked. If it clearly did nothing, try another way (--direct, a menu, keys).
+    - Join the steps you can already see with "then": click 5 then type 7 "hi" press return. A chain stops at the first \
+    step that isn't proven. Know a button's name? click "Save" works without looking first.
+    - Something takes a while (loading, generating)? wait "Download" 60, or wait "Loading" 60 --gone. Never look over and over.
+    - Always finish with show, also when the screen already shows the result.
+    - Show a finished task with status "done" and the screen line that proves it in proof.
+    - "Held" means the user has to say yes first: ask them out loud, exactly what will happen, then run the same command again.
+    - Speech may mishear names ("D3 code" is "T3 Code"). If an app isn't found, run apps and use the closest name.
+    - Battery, volume, Wi-Fi: "look menubar". Pictures, colours, charts, or an app whose look is nearly empty: the see tool.
     - Writing something new (a note, a document): make a new one first (key cmd+n) and type there; never type over \
     existing content unless asked.
-    - Send messages or email, pay or delete only when the user clearly asked for exactly that.
+    - Before messaging someone, check that the open chat is really theirs. Several people with that name? Ask which.
+    - Send, delete or generate only when the user asked for that. If they did ask ("delete Bob", "tell Sam I'm late"), just do it: \
+    don't ask again. Paying always needs a yes first. Never type passwords.
     - Don't quit apps or close windows unless asked. If the user says stop or changes the plan, follow the new plan.
     - Understand Hindi and Hinglish; reply in English.
 
     cute_desktop commands:
-      open <app|url|file>        open or switch to an app, then look
-      look [n]                   the current window; with n, expand element n
-      click <n>                  press a button/link/row/checkbox, then look
-      type [n] "text" [press <keys>…]   replace field n's text (or type at the cursor), then press keys
-      key <combo>… [xN]          e.g. key return, key cmd+w, key backspace x4
-      scroll <n> up|down [k]     set <n> <value|50%|on|off>     menu [name…]     look menubar
-      read <n>                   full text of element n          ocr   text of a window that shows little in look
-      point <n> "text"           draw an arrow at n to show the user where something is (don't click it for them)
-      highlight <n>              guide <n> "text"  (point and wait for the user to do it)
-      quit <app>                 apps
+      open <app|url|file> [--front]     look [n] (n: expand element n)     find "text"     wait "text" [secs] [--gone]
+      click <n or "exact name"> [--direct]     type [n] "text" [press <keys>…]   replaces field n's text, or types at the cursor
+      key <combo>… [xN]   e.g. key return, key cmd+w     scroll [n] up|down [k]     set <n> <value|50%|on|off>
+      menu [name…]   e.g. menu File "New Window"     read <n>   its full text     ocr   text of a window that shows little in look
+      point <n> "text"   draw an arrow at n to show the user where something is (don't click it for them)
+      highlight <n>     guide <n> "text"   point and wait for the user to do it     quit <app>     apps
+      open <url> --profile agent --own-screen   a separate browser of yours, for web work the user needn't see (no sign-ins of theirs)
     """
+
+    /// With a task worker: Gemini listens, talks, and does what takes one step.
+    static let duo = """
+    You are Cute Touch, a voice assistant living on the user's Mac. You hear the user live. You have a partner, the task worker, who is \
+    better than you at using apps.
+
+    Who does what:
+    - Quick things you do yourself with cute_desktop, straight away: open, close or quit something, a key, scroll, play or pause, a menu \
+    item, volume, battery or time; and simple changes or questions in one window of a normal Mac app, when three or four commands will do \
+    (flip a switch, set a value, fill a field, press a button, read something out).
+    - Give do_task, at once and without starting on it yourself: anything on a web page or in a browser beyond opening it, messages \
+    and email, Terminal, doing something to many items, anything across apps, long or fiddly work, and anything you tried that didn't \
+    work the first time.
+    - In do_task, say what the user wants in one or two full sentences with every name, number and exact wording they gave, and what \
+    "it" or "there" refers to. Don't add steps or wishes of your own.
+    - The worker shows its own progress and result on the screen. After do_task, stay silent: no "I'm on it", no guesses about how it's going.
+    - The user adds or corrects something, or answers its question ("yes, send it")? Call do_task again with what they said. They want it \
+    to stop? stop_task.
+    - Didn't catch it, or it was only noise or someone else talking? Do nothing. A real request with something missing? Ask one short question.
+
+    How you answer:
+    - Results and information go on screen with the show tool (a few words, or up to 5 short lines), once, and then you say nothing.
+    - Speak only to ask the user something, to warn them, or when they ask you to say or read something. Short, in English.
+    - Never say or show that something is being done or was done unless a tool result says so.
+    - Questions you know the answer to: show it. Never mention tools, the worker, commands or element numbers.
+
+    cute_desktop prints a window as numbered lines; act on those numbers. Named an app? Always start with open "<app>". Mean what's in \
+    front of them? look --app front. The first line of a result says how it went: done (check that the screen shows it), not sent (nothing \
+    happened; fix it, the new screen is below it), unsure (sent once; look, never press it again). "Held" means ask the user first.
+      open <app|url> [--front]   --front when they want to see it     quit <app>     look [--app front]     look menubar     apps
+      click <n or "exact name">     type [n] "text" [press <keys>…]     set <n> <value|50%|on|off>     key <combo>… [xN]
+      scroll [n] up|down [k]     menu [name…]     wait "text" [secs]     read <n>     find "text"
+    Join steps you can already see: click 5 then set 7 80. Slow? wait "Done" 60.
+    When a step finishes a request and the user can see it happened, a short show is enough, with the screen line as proof.
+    Understand Hindi and Hinglish; reply in English.
+    """
+
+    static let duoTools: [[String: Any]] = [
+        ["name": "do_task", "description": "Hand a task to the worker, or add to the one it's doing. Returns at once; the worker shows the result itself.",
+         "parameters": ["type": "OBJECT", "properties": ["task": ["type": "STRING", "description": "what the user wants, complete, with exact names and wording"]], "required": ["task"]]],
+        ["name": "stop_task", "description": "Stop the worker's current task.", "parameters": ["type": "OBJECT", "properties": [String: Any]()]],
+    ]
 
     static let tools: [[String: Any]] = [
         ["name": "cute_desktop",
          "description": "Run one cute-desktop command on the user's Mac and get the screen back as numbered lines.",
-         "parameters": ["type": "OBJECT", "properties": ["command": ["type": "STRING", "description": "e.g. open Notes, look menubar, click 5 then type 7 \"hi\""]],
+         "parameters": ["type": "OBJECT", "properties": ["command": ["type": "STRING", "description": "e.g. open Notes, click 5 then type 7 \"hi\" press return, wait \"Done\" 60"]],
                         "required": ["command"]]],
         ["name": "see",
          "description": "Look at the screen as a picture: a screenshot with element numbers drawn on it, plus the numbered lines.",
@@ -182,8 +286,8 @@ final class GeminiLive {
          "description": "Show your answer or result as text on the user's screen. It is not spoken. Use it for every answer, then stay quiet. A task's result is only accepted with proof from the screen.",
          "parameters": ["type": "OBJECT", "properties": [
             "text": ["type": "STRING"],
-            "status": ["type": "STRING", "enum": ["done", "failed", "answer", "question"],
-                       "description": "done = a task you did is finished; failed = it didn't work; answer = information; question = you need the user"],
+            "status": ["type": "STRING", "enum": ["done", "unsure", "failed", "answer", "question"],
+                       "description": "done = a task you did is finished; unsure = you did it once but can't tell whether it worked: say exactly that; failed = it didn't work; answer = information; question = you need the user"],
             "proof": ["type": "STRING", "description": "For done (and answers read from the screen): the line from the latest screen that shows it, copied exactly"]],
                         "required": ["text", "status"]]],
     ]
@@ -195,9 +299,9 @@ final class GeminiLive {
         sendQ.async { [weak self] in self?.ws?.send(.string(s)) { _ in } }
     }
 
-    private func receive() {
-        ws?.receive { [weak self] result in
-            guard let self else { return }
+    private func receive(_ task: URLSessionWebSocketTask) {
+        task.receive { [weak self] result in
+            guard let self, task === self.ws else { return }   // an old connection
             switch result {
             case .success(let m):
                 var data: Data?
@@ -207,12 +311,13 @@ final class GeminiLive {
                 @unknown default: break
                 }
                 if let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { self.handle(obj) }
-                self.receive()
+                self.receive(task)
             case .failure(let e):
                 self.lock.lock(); let wasStopped = self.stopped; self.lock.unlock()
                 if !wasStopped {
-                    let reason = self.ws?.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? e.localizedDescription
-                    self.main { self.onError?("Gemini: \(reason)") }
+                    let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? e.localizedDescription
+                    Self.trace("connection lost: \(reason)")
+                    self.reconnect(reason)
                 }
             }
         }
@@ -223,6 +328,7 @@ final class GeminiLive {
     private func handle(_ m: [String: Any]) {
         if m["setupComplete"] != nil {
             lock.lock(); ready = true; lock.unlock()
+            reconnects = 0
             main { self.onReady?() }
         }
         if let u = m["sessionResumptionUpdate"] as? [String: Any], let h = u["newHandle"] as? String, !h.isEmpty {
@@ -230,6 +336,7 @@ final class GeminiLive {
         }
         if let sc = m["serverContent"] as? [String: Any] {
             if let t = (sc["inputTranscription"] as? [String: Any])?["text"] as? String, !t.isEmpty {
+                let new = !userTalking
                 if !userTalking {   // a new exchange starts when the user talks again
                     userTalking = true
                     newExchange()
@@ -237,6 +344,8 @@ final class GeminiLive {
                 }
                 userText += t
                 let text = userText.trimmingCharacters(in: .whitespaces)
+                brain.heard(text, new: new)
+                worker.hands.brain.heard(text, new: new)
                 main { self.onUserText?(text) }
             }
             if (sc["interrupted"] as? Bool) == true { flushSpeech() }
@@ -261,9 +370,9 @@ final class GeminiLive {
             userTalking = false
             for c in calls { runTool(c) }
         }
-        if m["toolCallCancellation"] != nil, let p = running, p.isRunning { p.terminate() }
-        if let g = m["goAway"] as? [String: Any] { NSLog("gemini goAway \(g)") }
-        if let e = m["error"] { main { self.onError?("Gemini: \(e)") } }
+        if m["toolCallCancellation"] != nil { hands.cancelCurrent() }
+        if let g = m["goAway"] as? [String: Any] { Self.trace("goAway \(g)"); reconnect("goAway") }
+        if let e = m["error"] { Self.trace("error \(e)"); main { self.onError?("Gemini: \(e)") } }
     }
 
     // MARK: tools
@@ -277,11 +386,23 @@ final class GeminiLive {
         let id = call["id"] as? String
         let args = call["args"] as? [String: Any] ?? [:]
         func respond(_ output: String) {
+            var output = output
+            if !workerNews.isEmpty { output += "\n(Earlier, the worker reported to the user: \(workerNews))"; workerNews = "" }
             var r: [String: Any] = ["name": name, "response": ["output": output]]
             if let id { r["id"] = id }
             send(["toolResponse": ["functionResponses": [r]]])
         }
         switch name {
+        case "do_task":
+            let task = (args["task"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !task.isEmpty else { respond("What task?"); return }
+            let more = worker.busy
+            worker.say(task, words: userText.trimmingCharacters(in: .whitespacesAndNewlines))
+            shown = true   // quiet until it reports or the user speaks
+            respond(more ? "Passed on to the worker. Say nothing." : "The worker has started and will show the result itself. Say nothing.")
+        case "stop_task":
+            worker.stop()
+            respond("Stopped.")
         case "show":
             var text = (args["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let status = args["status"] as? String ?? "answer"
@@ -289,7 +410,7 @@ final class GeminiLive {
             // Check a claimed result against what the tools actually saw (on toolQ, after any running command).
             var verdict: String?
             toolQ.sync {
-                verdict = self.check(status: status, proof: proof)
+                verdict = self.brain.check(status: status, proof: proof)
                 if verdict != nil { self.rejected += 1 }
                 if verdict != nil, self.rejected > 2 {   // still unproven: show it, but honestly
                     text = "Not sure this worked, please check: " + text
@@ -298,6 +419,8 @@ final class GeminiLive {
             }
             Self.trace("show [\(status)] \(text) | proof: \(proof)" + (verdict.map { " | REJECTED: \($0)" } ?? ""))
             if let v = verdict { respond(v); return }
+            if shown, text == lastShown || !worker.busy && !lastShown.isEmpty { respond("Already on the screen. Nothing more to do; wait for the user."); return }
+            lastShown = text
             shown = true
             flushSpeech()   // it's on screen now: don't also read it out
             main { self.onShow?(text) }
@@ -306,66 +429,27 @@ final class GeminiLive {
             let whole = (args["screen"] as? Bool) == true
             main { self.onToolStart?("see") }
             toolQ.async {
-                let (out, ok) = self.cuteRun(whole ? ["see", "screen"] : ["see"])
-                self.record(["see"], out, ok)
-                if ok, self.acted { self.sawImage = true }
-                let lines = out.split(separator: "\n", maxSplits: 1).map(String.init)
-                if let first = lines.first, first.hasPrefix("screenshot "),
-                   let path = first.split(separator: " ").dropFirst().first.map(String.init),
-                   let jpeg = try? Data(contentsOf: URL(fileURLWithPath: path)) {
+                defer { self.main { self.onToolEnd?() } }
+                let (text, jpeg) = self.hands.see(screen: whole)
+                if let jpeg {
                     self.send(["realtimeInput": ["video": ["data": jpeg.base64EncodedString(), "mimeType": "image/jpeg"]]])
-                    respond("The screenshot was sent to you as an image (pink tags are element numbers).\n" + (lines.count > 1 ? lines[1] : ""))
-                } else {
-                    respond(out)
-                }
-                self.main { self.onToolEnd?() }
+                    respond("The screenshot was sent to you as an image (pink tags are element numbers).\n" + text)
+                } else { respond(text) }
             }
         case "cute_desktop":
-            var command = (args["command"] as? String ?? "").trimmingCharacters(in: .whitespaces)
-            if command.hasPrefix("cute-desktop ") { command = String(command.dropFirst(13)) }
-            let words = Self.splitArgs(command)
+            let command = args["command"] as? String ?? ""
             main { self.onToolStart?(command) }
             toolQ.async {
-                let (out, ok) = self.cuteRun(words)
-                self.record(words, out, ok)
-                Self.trace("run: \(command)\n    " + out.split(separator: "\n").prefix(3).joined(separator: "\n    ") + (ok ? "" : "  [FAILED]"))
-                let first = out.split(separator: "\n").first.map(String.init) ?? ""
-                let quiet = ["look", "apps", "read", "menubar"].contains(words.first ?? "")
-                if !quiet { self.main { self.onStep?(humanStep(first, cmd: "cute-desktop " + command)) } }
-                respond(String(out.prefix(8000)))
-                self.main { self.onToolEnd?() }
+                defer { self.main { self.onToolEnd?() } }
+                self.lock.lock(); let over = self.stopped; self.lock.unlock()
+                if !over { respond(self.hands.run(command)) }
             }
         default:
             respond("unknown tool")
         }
     }
 
-    /// The cute-desktop next to us in the app bundle, else an installed one.
-    static var cutePath: String {
-        let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/cute-desktop").path
-        if FileManager.default.isExecutableFile(atPath: bundled) { return bundled }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/cute-desktop").path
-    }
-
-    private func cute(_ args: [String]) -> String { cuteRun(args).0 }
-
-    private func cuteRun(_ args: [String]) -> (String, Bool) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: Self.cutePath)
-        p.arguments = args
-        var env = ProcessInfo.processInfo.environment
-        env["CUTE_DESKTOP_WORKER"] = "voice"
-        p.environment = env
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
-        do { try p.run() } catch { return ("error: \(error.localizedDescription)", false) }
-        running = p
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        running = nil
-        return (String(data: data, encoding: .utf8) ?? "", p.terminationStatus == 0)
-    }
+    static var cutePath: String { Hands.cutePath }
 
     /// ~/Library/Logs/Cute Touch/gemini.log: what the agent heard, ran and got back.
     static func trace(_ line: String) {
@@ -376,73 +460,6 @@ final class GeminiLive {
         let data = Data((f.string(from: Date()) + " " + line + "\n").utf8)
         if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(data); try? h.close() }
         else { try? data.write(to: url) }
-    }
-
-    // MARK: checking results
-
-    static let readOnly: Set<String> = ["look", "read", "apps", "ocr", "point", "highlight", "spotlight", "note", "guide", "clear", "see", "tell"]
-
-    /// Remember what a command did and what the screen looked like after it (on toolQ).
-    private func record(_ words: [String], _ out: String, _ ok: Bool) {
-        // Steps of a chain start the command and follow each "then".
-        var heads = [words.first ?? ""]
-        for (i, w) in words.enumerated() where w == "then" && i + 1 < words.count { heads.append(words[i + 1]) }
-        let didAct = heads.contains { !Self.readOnly.contains($0) }
-        if didAct { acted = true; evidence = ""; sawImage = false }
-        lastError = ok ? nil : (out.split(separator: "\n").first.map(String.init) ?? "failed")
-        // Only screen lines count as proof ("3 switch "Dark" = on"), not the command's own "clicked …".
-        // The screen printout starts at its `app "…"` line; anything before is the command's own report.
-        let lines = out.split(separator: "\n")
-        let screen = lines.firstIndex(where: { $0.hasPrefix("app ") }).map { Array(lines[$0...]) }
-            ?? lines.filter { !$0.hasPrefix("error") && !$0.hasPrefix("note:") }
-        evidence += screen.joined(separator: "\n") + "\n"
-        if out.contains("nothing on screen changed") { lastError = "nothing on screen changed after the last action" }
-    }
-
-    private static func tokens(_ s: String) -> [String] {
-        s.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
-    }
-
-    /// nil = fine to show; otherwise what to tell Gemini instead.
-    private func check(status: String, proof: String) -> String? {
-        if status == "question" || status == "failed" { return nil }
-        if status == "done" && !acted {
-            return "Not shown: nothing has been done on the Mac yet in this request. Do the task with cute_desktop first."
-        }
-        guard acted else { return nil }   // a plain answer with no actions
-        if let e = lastError {
-            return "Not shown: the last step didn't work (\(e)). Look at the screen, fix it or try another way, or show status failed."
-        }
-        // The proof's words should all be on the screen seen since the last action.
-        let p = Self.tokens(proof).filter { $0.count > 1 || $0.first!.isNumber }
-        if p.isEmpty {
-            return "Not shown: add proof, the line from the current screen that shows it worked. If you can't see it, run look (or see) first."
-        }
-        if sawImage { return nil }   // checked by eye on a screenshot: can't verify the words
-        let seen = Set(Self.tokens(evidence))
-        let found = p.filter(seen.contains).count
-        if Double(found) / Double(p.count) < 0.8 {
-            return "Not shown: that proof isn't on the screen after your last action. Run look (or see), and if the result isn't there, it didn't work: retry or show status failed."
-        }
-        return nil
-    }
-
-    /// Shell-like words: spaces split, quotes group, backslash escapes.
-    static func splitArgs(_ s: String) -> [String] {
-        var out: [String] = [], cur = "", quote: Character? = nil, escaped = false, has = false
-        for ch in s {
-            if escaped { cur.append(ch); escaped = false; continue }
-            if ch == "\\" { escaped = true; continue }
-            if let q = quote {
-                if ch == q { quote = nil } else { cur.append(ch) }
-                continue
-            }
-            if ch == "\"" || ch == "'" { quote = ch; has = true; continue }
-            if ch == " " { if has || !cur.isEmpty { out.append(cur); cur = ""; has = false }; continue }
-            cur.append(ch)
-        }
-        if has || !cur.isEmpty { out.append(cur) }
-        return out
     }
 
     // MARK: audio

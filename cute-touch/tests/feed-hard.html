@@ -1,0 +1,20 @@
+<!doctype html><meta charset=utf-8><title>feed</title><style>body{font:15px system-ui;margin:0;display:grid;grid-template-columns:200px 560px 300px;gap:20px}article{position:absolute;width:560px;height:400px;border-bottom:1px solid #ccc}main{position:relative}nav,aside{position:sticky;top:0;height:100vh;overflow:hidden}a{margin-right:6px}</style>
+<nav id=nav></nav><main id=m></main><aside id=s></aside>
+<script>
+// The way real feeds are: only the posts near the screen exist, same-looking buttons, clutter on both sides.
+const T=["First post","Second thoughts","lunch pictures","It got faster","Working hard","A quiet week","dinner pictures","New video is out","Thanks for 1k","Goodnight","Monday again","city walk","Shipping today","Last one for now"];
+const other=new Set([2,6,11]),liked=new Set([1,5,9]);let n=0;const H=400;
+nav.innerHTML=["Home","Explore","Notifications","Messages","Grok","Lists","Bookmarks","Communities","Premium","Profile","More"].map(x=>`<p><a href="#">${x}</a></p>`).join("");
+s.innerHTML="<h2>What's happening</h2>"+Array.from({length:14},(_,i)=>`<p><a href="#">Trending topic ${i+1}</a><button aria-label="More">…</button></p>`).join("")+"<h2>Who to follow</h2><p>Asha Other <button>Follow</button></p>";
+m.style.height=T.length*H+120+"px";
+function title(){document.title="liked "+[...liked].sort((a,b)=>a-b).join(",")+" presses "+n+" end"}
+const live={};
+function post(i){const a=document.createElement("article");a.style.top=120+i*H+"px";const who=other.has(i)?["Asha Other","@asha"]:["Ravi Test","@ravi"];
+a.innerHTML=(other.has(i)?'<a href="#">Ravi Test reposted</a><br>':"")+`<a href="#">${who[0]}</a><a href="#">${who[1]}</a><a href="#">${i+1}h</a><button aria-label="More">…</button><p>${T[i]}</p><a href="#"><img alt="Image" width=200 height=120></a><br>`;
+for(const [k,c] of [["Replies. Reply",12],["reposts. Repost",4]]){const b=document.createElement("button");b.textContent="○";b.setAttribute("aria-label",c+" "+k);a.append(b)}
+const b=document.createElement("button");const l=()=>{b.textContent=liked.has(i)?"♥":"♡";b.setAttribute("aria-label","21 Likes. "+(liked.has(i)?"Liked":"Like"))};
+b.onclick=()=>{liked.has(i)?liked.delete(i):liked.add(i);n++;l();title()};l();a.append(b);
+for(const k of ["8K views. View post analytics","Bookmark","Share post"]){const c=document.createElement("button");c.textContent="·";c.setAttribute("aria-label",k);a.append(c)}return a}
+function draw(){const t=scrollY-120,h=innerHeight;for(let i=0;i<T.length;i++){const on=i*H+H>t-200&&i*H<t+h+200;if(on&&!live[i]){live[i]=post(i);m.append(live[i])}else if(!on&&live[i]){live[i].remove();delete live[i]}}}
+m.insertAdjacentHTML("afterbegin","<h1>Ravi Test</h1>");addEventListener("scroll",draw);draw();title();
+</script>

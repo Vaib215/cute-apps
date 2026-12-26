@@ -123,21 +123,6 @@ struct Orb: View {
     }
 }
 
-/// Turns a cute-desktop result line into something a person would say.
-/// `clicked 6 "Wi-Fi"` → `Clicked "Wi-Fi"`, `typed into 17 "Search"` → `Typed into "Search"`.
-func humanStep(_ summary: String, cmd: String) -> String {
-    var s = summary.trimmingCharacters(in: .whitespaces)
-    if s.hasPrefix("app \"") { s = "Looked at " + s.dropFirst(4) }
-    s = s.replacingOccurrences(of: #"^(\w+(?: into)?) \d+ "#, with: "$1 ", options: .regularExpression)
-    s = s.replacingOccurrences(of: #"^(\w+) \d+$"#, with: "$1", options: .regularExpression)
-    if s.hasPrefix("error:") { s = "Retrying: " + s.dropFirst(6).trimmingCharacters(in: .whitespaces) }
-    if s.isEmpty || s.hasPrefix("(") {
-        let parts = cmd.split(separator: " ")
-        s = parts.count > 1 ? String(parts[1]).capitalized : "Working"
-    }
-    return s.prefix(1).uppercased() + s.dropFirst()
-}
-
 /// A click-through panel hanging under the pet (the card sits at its top).
 final class VoiceHUDPanel: NSPanel {
     /// The pet's window frame; the card hangs just below it.

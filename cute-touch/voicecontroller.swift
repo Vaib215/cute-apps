@@ -166,6 +166,16 @@ final class VoiceController {
         return false
     }
 
+    /// A typed request: the same agent, without opening the mic.
+    func ask(_ text: String) {
+        if active, let g = gemini { g.sendText(text); caption.heard = text; caption.mode = .working; armIdle(); return }
+        if active { handle(.final(text)); return }
+        typed = text
+        start()
+        typed = nil
+    }
+    private var typed: String?
+
     func start() {
         guard Self.ensureAccessibility() else {
             caption.heard = ""
@@ -185,6 +195,7 @@ final class VoiceController {
         ensureAgent()
         connectEvents()
         watchEsc()
+        if let typed { handle(.final(typed)); return }
         let e = engine ?? VoiceEngine(localeIDs: UserDefaults.standard.stringArray(forKey: "VoiceLocales") ?? ["en-IN", "hi-IN"])
         engine = e
         e.onEvent = { [weak self] ev in self?.handle(ev) }
@@ -199,6 +210,7 @@ final class VoiceController {
 
     /// Hard stop: agent, speech, drawings, mic.
     func stopAll(reason: String) {
+        GeminiLive.trace("stopped: \(reason)")
         if let g = gemini {
             g.interrupt(); g.stop(); gemini = nil
             toolsRunning = 0; geminiSpeaking = false
@@ -237,8 +249,12 @@ final class VoiceController {
     /// Close the mic after a quiet spell with nothing running.
     private func armIdle() {
         idleTimer?.invalidate()
-        idleTimer = Timer.scheduledTimer(withTimeInterval: awaitingAnswer ? 30 : 10, repeats: false) { [weak self] _ in
+        // Gemini keeps listening longer: with no panel, the panda's glow is the only sign the mic is on.
+        let quiet: TimeInterval = useGemini ? (awaitingAnswer ? 60 : 30) : (awaitingAnswer ? 30 : 10)
+        idleTimer = Timer.scheduledTimer(withTimeInterval: quiet, repeats: false) { [weak self] _ in
             guard let self, self.active, !self.taskRunning, !self.geminiSpeaking, !(self.engine?.isSpeaking ?? false) else { self?.armIdle(); return }
+            GeminiLive.trace("mic off: \(Int(quiet)) s quiet")
+            NSSound(named: "Pop")?.play()   // heard, so a closed mic isn't a surprise
             self.finishSoon(after: 0.5)
         }
     }
@@ -259,7 +275,13 @@ final class VoiceController {
         watchEsc()
         let g = GeminiLive()
         gemini = g
-        g.onReady = { [weak self] in self?.caption.status = "" }
+        let first = typed
+        g.textOnly = first != nil
+        var sentFirst = false
+        g.onReady = { [weak self, weak g] in
+            self?.caption.status = ""
+            if let first, !sentFirst { sentFirst = true; self?.caption.heard = first; self?.caption.mode = .working; g?.sendText(first) }
+        }
         g.onUserStart = { [weak self] in
             guard let self, self.active else { return }
             self.onBounce?()
@@ -325,6 +347,7 @@ final class VoiceController {
             self.armIdle()
         }
         g.onError = { [weak self] msg in
+            GeminiLive.trace("error shown: \(msg)")
             guard let self, self.active else { return }
             self.showReply(msg)
             self.finishSoon(after: 6)

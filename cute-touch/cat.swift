@@ -371,7 +371,7 @@ final class PetWindow {
     }
 
     init(onGesture: @escaping (PetMouseGesture) -> Void, wantsDoubleClick: @escaping () -> Bool,
-         onHover: @escaping (Bool) -> Void, onSettings: @escaping () -> Void,
+         onHover: @escaping (Bool) -> Void, onAsk: @escaping () -> Void, onSettings: @escaping () -> Void,
          isPaused: @escaping () -> Bool, onTogglePause: @escaping () -> Void) {
         panel = NSPanel(contentRect: NSRect(origin: .zero, size: Self.size),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -395,6 +395,7 @@ final class PetWindow {
         mouse.onHover = onHover
         mouse.menu_ = {
             let menu = NSMenu()
+            menu.addItem(ClosureMenuItem(title: "Type a request…", handler: onAsk))
             menu.addItem(ClosureMenuItem(title: "Settings…", handler: onSettings))
             menu.addItem(ClosureMenuItem(title: isPaused() ? "Resume detection" : "Pause detection", handler: onTogglePause))
             menu.addItem(.separator())
