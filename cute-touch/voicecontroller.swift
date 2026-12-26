@@ -420,22 +420,34 @@ final class VoiceController {
             ?? Bundle.main.resourceURL!.appendingPathComponent("agent/cute-agent.py").path
     }
 
-    /// Start the runner if it isn't answering.
+    private var runner: Process?
+    private var runnerStarted = Date.distantPast
+
+    /// Start the runner if it isn't answering. It quits by itself after a long unused spell, and when we're gone.
     private func ensureAgent() {
         var req = URLRequest(url: base.appendingPathComponent("health"))
         req.timeoutInterval = 0.5
         URLSession.shared.dataTask(with: req) { [weak self] _, resp, _ in
-            guard let self, (resp as? HTTPURLResponse)?.statusCode != 200 else { return }
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            p.arguments = ["-I", self.agentScript]
-            var env = ProcessInfo.processInfo.environment
-            env["PATH"] = (env["PATH"] ?? "") + ":/opt/homebrew/bin:\(NSHomeDirectory())/.local/bin"
-            p.environment = env
-            p.standardOutput = FileHandle.nullDevice
-            p.standardError = FileHandle.nullDevice
-            try? p.run()
+            guard (resp as? HTTPURLResponse)?.statusCode != 200 else { return }
+            DispatchQueue.main.async { self?.startAgent() }
         }.resume()
+    }
+
+    private func startAgent() {
+        // Every failed request asks for a runner: don't start another while one is starting or can't start.
+        guard runner?.isRunning != true, Date().timeIntervalSince(runnerStarted) > 1 else { return }
+        runnerStarted = Date()
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        p.arguments = ["-I", agentScript]
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = (env["PATH"] ?? "") + ":/opt/homebrew/bin:\(NSHomeDirectory())/.local/bin"
+        env["CUTE_AGENT_APP_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+        p.environment = env
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        runner = p
     }
 
     private func post(_ path: String, _ body: [String: String]?) {
@@ -444,16 +456,23 @@ final class VoiceController {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body ?? [:])
         req.timeoutInterval = 5
-        // The runner may still be starting: retry a few times.
-        func send(_ tries: Int) {
-            URLSession.shared.dataTask(with: req) { _, resp, err in
-                if (err != nil || resp == nil), tries > 0 {
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) { send(tries - 1) }
+        // A new task or a stop replaces what's still waiting for the runner, so a stopped command can't arrive late.
+        if path != "/steer" { postRound += 1 }
+        let round = postRound
+        // The runner may still be starting (over 2 s on a slow Mac), or be gone: retry for a while.
+        let deadline = Date() + 10
+        func send() {
+            URLSession.shared.dataTask(with: req) { [weak self] _, resp, err in
+                if err != nil || resp == nil, Date() < deadline {
+                    self?.ensureAgent()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { if self?.postRound == round { send() } }
                 }
             }.resume()
         }
-        send(8)
+        send()
     }
+
+    private var postRound = 0
 
     private lazy var sseSession: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -462,7 +481,7 @@ final class VoiceController {
         return URLSession(configuration: cfg, delegate: SSEDelegate(self), delegateQueue: .main)
     }()
 
-    private func connectEvents(retries: Int = 10) {
+    private func connectEvents(retries: Int = 20) {
         events?.cancel()
         eventsBuffer = Data()
         var req = URLRequest(url: base.appendingPathComponent("events"))
@@ -476,6 +495,7 @@ final class VoiceController {
 
     fileprivate func sseFailed() {
         guard active, sseRetries > 0 else { return }
+        ensureAgent()
         let left = sseRetries - 1
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.connectEvents(retries: left) }
     }
