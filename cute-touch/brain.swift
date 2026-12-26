@@ -174,6 +174,11 @@ final class Brain {
         if app.isEmpty, let c = words.first, !Self.readOnly.contains(c), !["open", "quit", "screen"].contains(c), !words.contains("--app") {
             return "Not sent: you haven't opened an app yet. If the user named one: open \"<app>\". If they mean what's in front of them: look --app front."
         }
+        // "Close the tab" isn't "quit the browser".
+        if Self.steps(words).contains(where: { $0.first == "quit" }), let t = said.last?.text,
+           has(t, "tabs?|windows?"), !has(t, "quit|exit|kill|force|apps?|browser") {
+            return "Not sent: they asked to close a tab or window, not the whole app. That's key cmd+w, once. If you already pressed it, it's done."
+        }
         for key in pressed(words) where doubted.contains(key) {
             return "Held, not sent: you pressed that button once and it may have worked, so pressing it again (in any way) could do it twice. Use show with status unsure to tell the user, or ask them whether to press it again."
         }

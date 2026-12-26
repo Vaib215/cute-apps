@@ -14,10 +14,15 @@ final class TaskWorker {
     private let q = DispatchQueue(label: "cutetouch.worker")
     private var proc: Process?
     private var input: FileHandle?
+    private var killed = false             // proc is on its way out: nothing it says counts any more
     private var buffer = Data()
+    private var searched = 0               // how much of buffer is known to have no newline
     private var sock: Int32 = -1
     private(set) var busy = false
-    private var stopping = false
+    private var asked = 0                  // hands.stops when this task was asked for
+    private var stopping: Bool { hands.stops != asked }
+    private var interrupted = false
+    private var next: [() -> Void] = []    // said after a stop, while the stopped task is still ending
     private var nudged = false
     private var idle: DispatchWorkItem?
 
@@ -49,32 +54,40 @@ final class TaskWorker {
 
     /// A task, or more to say about the one it's doing.
     func say(_ text: String, words: String) {
-        q.async {
-            do { try self.launch() } catch { DispatchQueue.main.async { self.onFinish?("Couldn't start Claude Code: \(error.localizedDescription)", false) }; return }
-            self.hands.resume()
-            let more = self.busy
-            if !more {
-                self.busy = true; self.nudged = false
-                DispatchQueue.main.async { self.onStart?() }
-            }
-            self.stopping = false
-            self.hands.brain.newExchange()
-            GeminiLive.trace("[worker] \(more ? "also" : "task"): \(text)")
-            let now = Date().formatted(date: .abbreviated, time: .shortened)
-            self.send(text: (more ? "While you were working, the user said something that changes or adds to the task: " : "") + text
-                      + "\n\nThe user's own words (heard by a speech recogniser, so names may be off): “\(words)”\nNow: \(now)\n"
-                      + (more ? "" : self.hands.whatsInFront()))
+        let asked = hands.stops
+        q.async { self.begin(text, words: words, asked: asked) }
+    }
+
+    private func begin(_ text: String, words: String, asked: Int) {
+        // Its end would be taken for the end of this one: wait for it (2 s at most, see stop).
+        if busy, stopping { next.append { self.begin(text, words: words, asked: asked) }; return }
+        guard hands.resume(asked) else { return }   // the user said stop before it began
+        do { try launch() } catch { DispatchQueue.main.async { self.onFinish?("Couldn't start Claude Code: \(error.localizedDescription)", false) }; return }
+        let more = busy
+        if !more {
+            busy = true; nudged = false; interrupted = false
+            self.asked = asked
+            DispatchQueue.main.async { self.onStart?() }
         }
+        hands.brain.newExchange()
+        GeminiLive.trace("[worker] \(more ? "also" : "task"): \(text)")
+        let now = Date().formatted(date: .abbreviated, time: .shortened)
+        let front = more ? "" : hands.whatsInFront()
+        if stopping, !more { finish(nil); return }   // stopped during the look: Claude never hears of it
+        send(text: (more ? "While you were working, the user said something that changes or adds to the task: " : "") + text
+             + "\n\nThe user's own words (heard by a speech recogniser, so names may be off): “\(words)”\nNow: \(now)\n"
+             + front)
     }
 
     func stop() {
-        hands.stop()
+        hands.stop()   // from here on `stopping` is true, and a look that's holding up q ends
         q.async {
-            guard self.busy else { return }
-            self.stopping = true
+            guard self.busy, self.stopping, !self.interrupted else { return }
+            self.interrupted = true
             self.write(["type": "control_request", "request_id": UUID().uuidString, "request": ["subtype": "interrupt"]])
             // It should end its turn at once; if not, end it.
-            self.q.asyncAfter(deadline: .now() + 2) { if self.stopping, self.busy { self.kill_() } }
+            let task = self.asked
+            self.q.asyncAfter(deadline: .now() + 2) { if self.busy, self.stopping, self.asked == task { self.kill_() } }
         }
     }
 
@@ -89,7 +102,7 @@ final class TaskWorker {
 
     private func launch() throws {
         idle?.cancel()
-        if let p = proc, p.isRunning { return }
+        if let p = proc, p.isRunning, !killed { return }
         guard let claude = Self.claude, let relay = Self.relay else { throw VoiceEngine.VoiceError("Claude Code isn't installed") }
         try listen_()
         let mcp = ["mcpServers": ["mac": ["command": "/usr/bin/python3", "args": ["-I", relay, Self.sockPath]]]]
@@ -109,7 +122,7 @@ final class TaskWorker {
         p.environment = env
         let i = Pipe(), o = Pipe()
         p.standardInput = i; p.standardOutput = o; p.standardError = FileHandle.nullDevice
-        buffer = Data()
+        buffer = Data(); searched = 0
         o.fileHandleForReading.readabilityHandler = { [weak self] h in
             let d = h.availableData
             if d.isEmpty { h.readabilityHandler = nil }
@@ -125,10 +138,11 @@ final class TaskWorker {
         signal(SIGPIPE, SIG_IGN)
         try p.run()
         proc = p
+        killed = false
         input = i.fileHandleForWriting
     }
 
-    private func kill_() { proc?.terminate() }
+    private func kill_() { killed = true; proc?.terminate() }
 
     /// Gone after a few quiet minutes; the next task starts a new conversation.
     private func armIdle() {
@@ -139,11 +153,12 @@ final class TaskWorker {
     }
 
     private func read(_ d: Data, from p: Process) {
-        guard p === proc else { return }
+        guard p === proc, !killed else { return }
         buffer.append(d)
-        while let nl = buffer.firstIndex(of: 10) {
+        // Only what's new is searched: a screenshot is one long line that comes in many small pieces.
+        while let nl = buffer[searched...].firstIndex(of: 10) {
             let line = Data(buffer[buffer.startIndex..<nl])
-            buffer = Data(buffer[buffer.index(after: nl)...])
+            buffer = Data(buffer[buffer.index(after: nl)...]); searched = 0
             guard let e = try? JSONSerialization.jsonObject(with: line) as? [String: Any], e["type"] as? String == "result" else { continue }
             guard busy else { continue }
             if stopping { finish(nil); continue }
@@ -157,10 +172,11 @@ final class TaskWorker {
             }
             finish(text.isEmpty ? "That didn't work; no answer came back." : text)
         }
+        searched = buffer.count
     }
 
     private func finish(_ raw: String?) {
-        busy = false; stopping = false
+        busy = false
         armIdle()
         var t = raw ?? ""
         GeminiLive.trace("[worker] finished: \(raw ?? "stopped")")
@@ -170,6 +186,9 @@ final class TaskWorker {
         if t.hasPrefix("UNSURE:") { t = "Not sure this worked: " + t.dropFirst(7).trimmingCharacters(in: .whitespaces) }
         t = t.trimmingCharacters(in: .whitespacesAndNewlines)
         DispatchQueue.main.async { self.onFinish?(t, ask) }
+        let waiting = next
+        next = []
+        waiting.forEach { $0() }
     }
 
     // MARK: its tools

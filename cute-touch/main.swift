@@ -27,16 +27,16 @@ final class AppModel: ObservableObject {
     }
     // Notch panel launcher: apps the user pinned + apps recently brought to the front.
     @Published var pinnedApps = UserDefaults.standard.stringArray(forKey: "PinnedApps") ?? [] {
-        didSet { UserDefaults.standard.set(pinnedApps, forKey: "PinnedApps") }
+        didSet { UserDefaults.standard.set(pinnedApps, forKey: "PinnedApps"); preloadIcons() }
     }
     @Published var recentApps = UserDefaults.standard.stringArray(forKey: "RecentApps") ?? [] {
-        didSet { UserDefaults.standard.set(recentApps, forKey: "RecentApps") }
+        didSet { UserDefaults.standard.set(recentApps, forKey: "RecentApps"); preloadIcons() }
     }
     @Published var showPinned = UserDefaults.standard.object(forKey: "ShowPinned") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(showPinned, forKey: "ShowPinned") }
+        didSet { UserDefaults.standard.set(showPinned, forKey: "ShowPinned"); preloadIcons() }
     }
     @Published var showRecent = UserDefaults.standard.object(forKey: "ShowRecent") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(showRecent, forKey: "ShowRecent") }
+        didSet { UserDefaults.standard.set(showRecent, forKey: "ShowRecent"); preloadIcons() }
     }
     static let recentLimit = 6
 
@@ -174,6 +174,13 @@ final class AppModel: ObservableObject {
         Array(recentApps.filter {
             !pinnedApps.contains($0) && !$0.hasSuffix("/Finder.app") && FileManager.default.fileExists(atPath: $0)
         }.prefix(Self.recentLimit))
+    }
+
+    /// Has the panel's icons ready before it opens. Doesn't check that recents still exist: a dead network
+    /// volume would hang us on every app switch.
+    func preloadIcons() {
+        let recents = recentApps.filter { !pinnedApps.contains($0) }.prefix(Self.recentLimit)
+        AppIcons.preload((showPinned ? pinnedApps : []) + (showRecent ? recents : []), keeping: pinnedApps + recentApps)
     }
 
     /// Every activated app, newest first (Finder included) — what "Switch to last app" walks.
@@ -410,7 +417,7 @@ struct LauncherContent: View {
         HStack(spacing: 6) {
             if model.showPinned {
                 ForEach(model.pinnedApps, id: \.self) { path in
-                    AppIconButton(path: path, running: model.runningPaths.contains(path), open: { model.openApp(path) }, onHover: { model.iconHovered($0 ? path : nil) }) {
+                    AppIconButton(app: AppIcons.app(path), running: model.runningPaths.contains(path), open: { model.openApp(path) }, onHover: { model.iconHovered($0 ? path : nil) }) {
                         Button("Unpin") { model.pinnedApps.removeAll { $0 == path } }
                     }
                 }
@@ -419,7 +426,7 @@ struct LauncherContent: View {
                 Divider().frame(height: 26).padding(.horizontal, 4)
             }
             ForEach(recents, id: \.self) { path in
-                AppIconButton(path: path, running: model.runningPaths.contains(path), open: { model.openApp(path) }, onHover: { model.iconHovered($0 ? path : nil) }) {
+                AppIconButton(app: AppIcons.app(path), running: model.runningPaths.contains(path), open: { model.openApp(path) }, onHover: { model.iconHovered($0 ? path : nil) }) {
                     Button("Pin") { model.pinnedApps.append(path) }
                     Button("Remove from recents") { model.recentApps.removeAll { $0 == path } }
                 }
@@ -440,21 +447,103 @@ struct LauncherContent: View {
     }
 }
 
-enum AppIcons {
-    private static var cache: [String: NSImage] = [:]
-    static func icon(_ path: String) -> NSImage {
-        if let i = cache[path] { return i }
-        let i = NSWorkspace.shared.icon(forFile: path)
-        cache[path] = i
-        return i
+/// One app's icon and name, loaded off the main thread: macOS can take 50 ms to draw an icon for the first time.
+final class AppIcon: ObservableObject {
+    static let size: CGFloat = 38   // in the panel
+    private static let blank = NSImage(size: NSSize(width: size, height: size))
+    @Published private(set) var image = blank
+    @Published private(set) var name: String
+    let path: String
+    private var version: String?    // of the app the icon was read from; nil until loaded
+    private var work: Operation?
+
+    init(_ path: String) {
+        self.path = path
+        name = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
     }
-    static func name(_ path: String) -> String {
-        FileManager.default.displayName(atPath: path).replacingOccurrences(of: ".app", with: "")
+
+    /// Ahead of time, at low priority.
+    func preload() {
+        if work == nil { load(on: AppIcons.background) }
+    }
+
+    /// It's on screen: load it now, or look for a newer icon if the app was updated.
+    func shown() {
+        guard work?.isExecuting != true else { return }   // also: never pile up on a volume that doesn't answer
+        work?.cancel()
+        load(on: AppIcons.urgent)
+    }
+
+    private func load(on queue: OperationQueue) {
+        let path = path, old = version, scale = NSScreen.screens.first?.backingScaleFactor ?? 2
+        let op = BlockOperation { [weak self] in
+            let new = Self.version(path)
+            // An app that's gone for now (being updated, volume ejected) keeps the icon it had.
+            if let old, new == old || new.isEmpty { return }
+            let image = NSWorkspace.shared.icon(forFile: path)
+            Self.draw(image, scale)
+            let name = FileManager.default.displayName(atPath: path).replacingOccurrences(of: ".app", with: "")
+            DispatchQueue.main.async {
+                self?.image = image
+                self?.name = name
+                self?.version = new
+            }
+        }
+        work = op
+        queue.addOperation(op)
+    }
+
+    /// An NSImage does its work at the first draw, separately for each size, and keeps the result.
+    private static func draw(_ image: NSImage, _ scale: CGFloat) {
+        let px = Int(size * scale)
+        guard let c = CGContext(data: nil, width: px, height: px, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        c.scaleBy(x: scale, y: scale)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: c, flipped: false)
+        image.draw(in: NSRect(x: 0, y: 0, width: size, height: size))
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    /// Changes when the app is updated or replaced; empty when there is no app.
+    private static func version(_ path: String) -> String {
+        [path, path + "/Contents/Info.plist"].map { p in
+            var s = stat()
+            return stat(p, &s) == 0 ? "\(s.st_ino) \(s.st_mtimespec.tv_sec) " : ""
+        }.joined()
+    }
+}
+
+/// Main thread only.
+enum AppIcons {
+    private static var cache: [String: AppIcon] = [:]
+    static let background = queue(.utility, 2)
+    static let urgent = queue(.userInitiated, 8)
+
+    static func app(_ path: String) -> AppIcon {
+        if let a = cache[path] { return a }
+        let a = AppIcon(path)
+        cache[path] = a
+        return a
+    }
+
+    /// Forgets every app that isn't in `keeping`.
+    static func preload(_ paths: [String], keeping: [String]) {
+        let keep = Set(keeping)
+        cache = cache.filter { keep.contains($0.key) }
+        for p in paths { app(p).preload() }
+    }
+
+    private static func queue(_ qos: QualityOfService, _ width: Int) -> OperationQueue {
+        let q = OperationQueue()
+        q.qualityOfService = qos
+        q.maxConcurrentOperationCount = width
+        return q
     }
 }
 
 struct AppIconButton<Menu: View>: View {
-    let path: String
+    @ObservedObject var app: AppIcon
     var running = false
     let open: () -> Void
     var onHover: (Bool) -> Void = { _ in }
@@ -463,10 +552,10 @@ struct AppIconButton<Menu: View>: View {
 
     var body: some View {
         Button(action: open) {
-            Image(nsImage: AppIcons.icon(path))
+            Image(nsImage: app.image)
                 .resizable()
                 .interpolation(.high)
-                .frame(width: 38, height: 38)
+                .frame(width: AppIcon.size, height: AppIcon.size)
                 .scaleEffect(hover ? 1.14 : 1)
                 .animation(.spring(response: 0.22, dampingFraction: 0.65), value: hover)
                 // Dock-style "open" dot.
@@ -478,8 +567,9 @@ struct AppIconButton<Menu: View>: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0; onHover($0) }
-        .anchorPreference(key: IconAnchorKey.self, value: .bounds) { [path: $0] }
-        .help(AppIcons.name(path))
+        .anchorPreference(key: IconAnchorKey.self, value: .bounds) { [app.path: $0] }
+        .help(app.name)
+        .onAppear { app.shown() }
         .contextMenu { menu() }
     }
 }
@@ -708,6 +798,7 @@ final class CuteTouchApp: NSObject, NSApplicationDelegate {
         // Recent apps + running dots for the notch launcher.
         if let front = NSWorkspace.shared.frontmostApplication { model.noteActivated(front) }
         model.refreshRunning()
+        model.preloadIcons()
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 self?.model.refreshRunning()

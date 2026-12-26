@@ -105,29 +105,44 @@ final class VoiceEngine: @unchecked Sendable {
     }
 
     /// Open the mic (voice processing on) and start live transcription.
+    /// The mic opens first and its audio is held until the recognizer has loaded (0.2-1.2 s), so the
+    /// first words aren't lost. A stop() on the way ends this quietly; only real failures throw.
     func start() async throws {
-        if wantListening { return }
-        try await Self.requestMicAccess()
-        try await startRecognizer()
-        wantListening = true
+        guard let session = beginSession() else { return }
         do {
-            try await onAudioQ { try self.startAudioEngine() }
+            try await Self.requestMicAccess()
+            try await onAudioQ {
+                // stop() closes the mic on this queue too, so it can't be opened behind its back.
+                guard self.isCurrent(session) else { return }
+                self.stateQ.sync { self.held = []; self.heldDur = 0 }
+                try self.startAudioEngine()
+                self.installDeviceListeners()
+            }
+            guard isCurrent(session) else { return }
+            try await loadRecognizer()
+            stateQ.sync {
+                guard self.isCurrent(session) else { return }
+                self.releaseHeld()
+                self.emit(.listening)
+            }
         } catch {
-            wantListening = false
-            stopRecognizer()
+            // Already stopped (or started again): nobody is waiting for this one's error.
+            guard isCurrent(session) else { return }
+            stop()
             throw error
         }
-        installDeviceListeners()
-        emit(.listening)
     }
 
     /// Close mic + recognizer. Also cuts any TTS that plays through the mic engine.
     /// Non-blocking: the engine is torn down on a background queue (a later start() waits for it).
     func stop() {
-        wantListening = false
-        removeDeviceListeners()
+        endSession()
+        stateQ.async { self.held = nil }
         stopSpeaking()
-        audioQ.async { self.teardownAudioEngine() }
+        audioQ.async {
+            self.removeDeviceListeners()
+            self.teardownAudioEngine()
+        }
         stopRecognizer()
     }
 
@@ -137,8 +152,10 @@ final class VoiceEngine: @unchecked Sendable {
         guard !trimmed.isEmpty else { return }
         stopSpeaking()
         let useSystem = Self.useSystemVoice
-        let choice = Self.voiceChoice(for: trimmed)
-        Self.log("tts: \(useSystem ? "system voice (NSSpeechSynthesizer)" : "AVSpeech \(choice.voice?.identifier ?? "default") (\(choice.reason))")")
+        if Self.debug {   // voiceChoice lists every installed voice (~0.1 s): only look it up when it is logged
+            let choice = Self.voiceChoice(for: trimmed)
+            Self.log("tts: \(useSystem ? "system voice (NSSpeechSynthesizer)" : "AVSpeech \(choice.voice?.identifier ?? "default") (\(choice.reason))")")
+        }
 
         let words = Self.echoWords(trimmed)
         let stops = Self.stopWordsIn(trimmed)
@@ -298,7 +315,21 @@ final class VoiceEngine: @unchecked Sendable {
         /// mic engine runs, not at all), and must never be mistaken for a later request's.
         private final class Request: NSObject, NSSpeechSynthesizerDelegate {
             var done = false
-            func speechSynthesizer(_ sender: NSSpeechSynthesizer, didFinishSpeaking finishedSpeaking: Bool) { done = true }
+            private let doneSignal = DispatchSemaphore(value: 0)
+            func speechSynthesizer(_ sender: NSSpeechSynthesizer, didFinishSpeaking finishedSpeaking: Bool) {
+                done = true
+                doneSignal.signal()
+            }
+
+            /// Sleep up to 10 ms, less if the callback arrives. It is always delivered on the main thread, so
+            /// only there must the run loop be pumped; on a queue's thread run() returns at once and would spin.
+            func waitBriefly() {
+                if Thread.isMainThread {
+                    RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+                } else {
+                    _ = doneSignal.wait(timeout: .now() + 0.01)
+                }
+            }
         }
         private var retired: [(NSSpeechSynthesizer, Request)] = []   // stopped ones, kept until their callback
 
@@ -327,7 +358,7 @@ final class VoiceEngine: @unchecked Sendable {
             var stable = false
             while !finished && Date() < deadline {
                 if cancelled() { return nil }
-                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+                req.waitBriefly()
                 let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
                 if size > 0 && firstSize < 0 { firstSize = size }
                 if size != lastSize { lastSize = size; stableSince = Date() }
@@ -537,6 +568,10 @@ final class VoiceEngine: @unchecked Sendable {
     private var analyzerFed: Double = 0          // seconds fed to the analyzer
     private var preroll: [AVAudioPCMBuffer] = []
     private var prerollDur: Double = 0
+    private var held: [AVAudioPCMBuffer]?        // mic audio waiting for the recognizer to load; nil = live
+    private var heldDur: Double = 0
+    private static let maxHeld: Double = 15      // s; about 3 MB
+    private var catchUpUntil: Double = 0         // input-clock seconds; see releaseHeld
     private var uState: UState = .idle
     private var cut: Double = 0                  // analyzer time where the current utterance starts
     private var cutCandidate: Double = 0
@@ -572,11 +607,23 @@ final class VoiceEngine: @unchecked Sendable {
     private var watchdog: DispatchSourceTimer?
     private var deafStarts = 0
     private var noVPUntil: UInt64 = 0
-    private var wantListening: Bool {
-        get { flagLock.lock(); defer { flagLock.unlock() }; return _want }
-        set { flagLock.lock(); _want = newValue; flagLock.unlock() }
+    private var wantListening: Bool { flagLock.lock(); defer { flagLock.unlock() }; return _want }
+    /// Each start() gets its own number, so one that is still loading can tell it was stopped, even
+    /// if another start() came after the stop.
+    private func beginSession() -> Int? {
+        flagLock.lock(); defer { flagLock.unlock() }
+        if _want { return nil }
+        _want = true
+        _session += 1
+        return _session
+    }
+    private func endSession() { flagLock.lock(); _want = false; flagLock.unlock() }
+    private func isCurrent(_ session: Int) -> Bool {
+        flagLock.lock(); defer { flagLock.unlock() }
+        return _want && _session == session
     }
     private var _want = false
+    private var _session = 0
     private var _echoCancelled = false
     private let flagLock = NSLock()
 
@@ -645,8 +692,22 @@ final class VoiceEngine: @unchecked Sendable {
         if debug { FileHandle.standardError.write((s + "\n").data(using: .utf8)!) }
     }
 
+    /// startRecognizer() for a mic that is already open: gives up after 8 s, because loading can hang
+    /// (or be a model download, which carries on) and the mic must not stay open for nothing.
+    private func loadRecognizer() async throws {
+        let (done, cont) = AsyncThrowingStream.makeStream(of: Void.self)
+        Task {
+            do { try await self.startRecognizer(); cont.yield() } catch { cont.finish(throwing: error) }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 8) {
+            cont.finish(throwing: VoiceError("speech recognition is still loading, try again in a moment"))
+        }
+        for try await _ in done { return }
+    }
+
+    /// Throws CancellationError if stopRecognizer() or another start came while it was loading.
     private func startRecognizer() async throws {
-        stopRecognizer()
+        let loadGen = stopRecognizer()
         // Plan: accurate SpeechTranscriber for the primary locale (+ any other non-English locale),
         // plus a DictationTranscriber "fast lane" in the first English locale, which streams
         // partials every ~250 ms (SpeechTranscriber only updates about once per second).
@@ -687,6 +748,7 @@ final class VoiceEngine: @unchecked Sendable {
         let ctxStrings = contextualStrings + Self.stopWords
         var lanes: [Lane] = []
         for (m, st) in modules {
+            guard stateQ.sync(execute: { self.recognizerGen == loadGen }) else { break }
             let ctx = AnalysisContext()
             ctx.contextualStrings[.general] = ctxStrings
             let an = SpeechAnalyzer(modules: [m], options: .init(priority: .userInitiated, modelRetention: .processLifetime))
@@ -697,7 +759,8 @@ final class VoiceEngine: @unchecked Sendable {
             lanes.append(Lane(st, an, cont))
         }
 
-        let gen: Int = stateQ.sync {
+        let installed: Int? = stateQ.sync {
+            guard self.recognizerGen == loadGen else { return nil }
             self.recognizerGen += 1
             self.lanes = lanes
             self.primaryIdx = 0
@@ -707,6 +770,10 @@ final class VoiceEngine: @unchecked Sendable {
             self.converterInFormat = nil
             self.resetPipeline()
             return self.recognizerGen
+        }
+        guard let gen = installed else {
+            Self.shut(lanes)
+            throw CancellationError()
         }
         for (i, (m, st)) in modules.enumerated() {
             let tag = "\(st.localeID)\(st.fast ? "/dict" : "")"
@@ -733,16 +800,22 @@ final class VoiceEngine: @unchecked Sendable {
         }
     }
 
-    private func stopRecognizer() {
-        let old: [Lane] = stateQ.sync {
+    @discardableResult
+    private func stopRecognizer() -> Int {
+        let (old, gen): ([Lane], Int) = stateQ.sync {
             let r = self.lanes
             self.recognizerGen += 1
             self.lanes = []
             self.fastIdx = nil
             self.uState = .idle
-            return r
+            return (r, self.recognizerGen)
         }
-        for l in old {
+        Self.shut(old)
+        return gen
+    }
+
+    private static func shut(_ lanes: [Lane]) {
+        for l in lanes {
             l.cont.finish()
             l.task?.cancel()
             let a = l.analyzer
@@ -761,6 +834,7 @@ final class VoiceEngine: @unchecked Sendable {
             guard let self, self.wantListening, self.stateQ.sync(execute: { self.recognizerGen == g }) else { return }
             Task {
                 do { try await self.startRecognizer() }
+                catch is CancellationError {}   // stopped meanwhile
                 catch { self.emit(.error("recognizer restart failed: \(error.localizedDescription)")) }
             }
         }
@@ -791,8 +865,29 @@ final class VoiceEngine: @unchecked Sendable {
         finalizeToken += 1
     }
 
+    /// The recognizer is ready: run the held audio through the pipeline, then go live. Nothing can slip
+    /// in between, since live audio arrives on this queue too.
+    private func releaseHeld() {
+        guard let early = held else { return }
+        held = nil
+        // This takes milliseconds, so the recognizer still has to catch up: don't call the user's words
+        // noise only because their text isn't there yet.
+        catchUpUntil = inputClock + heldDur + noiseTimeout
+        for b in early { ingest(b) }
+    }
+
     /// One mono float buffer of input audio (mic or file).
     private func ingest(_ buf: AVAudioPCMBuffer) {
+        if held != nil {
+            held!.append(buf)
+            heldDur += Double(buf.frameLength) / buf.format.sampleRate
+            // Full: drop the oldest, so what's left still runs straight into the live audio.
+            while heldDur > Self.maxHeld, let f = held!.first {
+                heldDur -= Double(f.frameLength) / f.format.sampleRate
+                held!.removeFirst()
+            }
+            return
+        }
         let n = Int(buf.frameLength)
         guard n > 0, let p = buf.floatChannelData?[0] else { return }
         let sr = buf.format.sampleRate
@@ -859,7 +954,7 @@ final class VoiceEngine: @unchecked Sendable {
             let text = currentText()
             if silence >= finalSilence && !text.isEmpty {
                 beginFinalize()
-            } else if silence >= noiseTimeout && text.isEmpty {
+            } else if silence >= noiseTimeout && text.isEmpty && now >= catchUpUntil {
                 // VAD fired but nothing was recognized: treat as noise, drop silently.
                 uState = .idle
                 cut = analyzerFed

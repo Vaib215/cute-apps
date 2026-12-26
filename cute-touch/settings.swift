@@ -5,6 +5,7 @@ import SwiftUI
 
 final class SettingsWindowController {
     private var window: NSWindow?
+    private lazy var content = NSHostingView(rootView: SettingsView(model: model))
     private let model: AppModel
 
     init(model: AppModel) { self.model = model }
@@ -16,13 +17,32 @@ final class SettingsWindowController {
                              backing: .buffered, defer: false)
             w.title = "Cute Touch Settings"
             w.isReleasedWhenClosed = false
-            w.contentView = NSHostingView(rootView: SettingsView(model: model))
+            w.contentView = content
             w.center()
             window = w
+            // A closed window keeps its content running: the pets go on blinking and the form redraws on every
+            // app switch. Take the content out until the next show(); keeping it makes reopening quick.
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: nil) { [weak w] _ in
+                DispatchQueue.main.async { if let w, !w.isVisible { w.contentView = nil } }   // unless reopened already
+            }
+        } else if let w = window, w.contentView !== content {
+            let frame = w.frame
+            w.contentView = content
+            w.setFrame(frame, display: false)   // new content can resize the window
         }
         model.accessibilityTrusted = ActionRunner.accessibilityTrusted
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+private struct PinnedAppLabel: View {
+    @ObservedObject var app: AppIcon
+
+    var body: some View {
+        Image(nsImage: app.image).resizable().frame(width: 20, height: 20)
+            .onAppear { app.shown() }
+        Text(app.name)
     }
 }
 
@@ -135,8 +155,7 @@ struct SettingsView: View {
             Section {
                 ForEach(model.pinnedApps, id: \.self) { path in
                     HStack(spacing: 10) {
-                        Image(nsImage: AppIcons.icon(path)).resizable().frame(width: 20, height: 20)
-                        Text(AppIcons.name(path))
+                        PinnedAppLabel(app: AppIcons.app(path))
                         Spacer()
                         Button {
                             model.pinnedApps.removeAll { $0 == path }

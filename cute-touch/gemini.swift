@@ -15,6 +15,7 @@ final class GeminiLive {
     var onToolEnd: (() -> Void)?
     var onStep: ((String) -> Void)?              // a finished step, in plain words
     var onShow: ((String) -> Void)?              // an answer for the panel
+    var onDraw: ((String, Data?) -> Void)?       // draw this (over this picture of the screen); empty: take the drawing away
     var onSpeech: ((String) -> Void)?            // what Gemini is saying out loud (so far)
     var onSpeaking: ((Bool) -> Void)?
     var onTurnComplete: (() -> Void)?
@@ -27,13 +28,29 @@ final class GeminiLive {
     private static var resumeHandle: String?
     private static var resumeAt = Date.distantPast
 
-    private var ws: URLSessionWebSocketTask?
     private let urlSession = URLSession(configuration: .default)
     private let sendQ = DispatchQueue(label: "cutetouch.gemini.send")
     private let toolQ = DispatchQueue(label: "cutetouch.gemini.tools")
+    private let netQ = DispatchQueue(label: "cutetouch.gemini.connect", qos: .userInitiated)
+    private let looking = DispatchGroup()        // the first look at the screen
+    private var lookUntil = DispatchTime.now()   // when to stop waiting for it (set once, in start)
+    private static let patience: TimeInterval = 20   // seconds without a session before giving up
+
+    // The connection. The mic, the network and the main thread all use these: only with lock held, and briefly.
     private let lock = NSLock()
+    private var ws: URLSessionWebSocketTask?
     private var ready = false
     private var stopped = false
+    private var wasReady = false                 // there has been a session
+    private var awaySince: Date?                 // no session since then; nil also once given up
+    private var tries = 0
+    private var trouble = "couldn't connect"     // the latest reason, for the user
+    private var greeting = ""                    // what was on screen when the user started
+    // What to send as soon as there's a session. Only things never sent before: hearing a command
+    // twice ("send it") would be worse than missing a word.
+    private var waiting: [String] = []
+    private var waitingAudio: [String] = []
+    private var waitingSize = 0                  // of the audio
 
     // audio
     private var engine: AVAudioEngine?
@@ -55,21 +72,24 @@ final class GeminiLive {
     private let worker = TaskWorker.shared       // for everything else
     private var workerNews = ""                  // what the worker reported, for Gemini's next tool answer
     private var lastShown = ""
-    private var greeting = ""                    // what was on screen when the user started
 
     // MARK: lifecycle
 
     func start() throws {
         Self.trace("session start")
-        // The mic first (nothing said is lost), then a look at what's in front while it connects: the
-        // agent knows what "this" is, and can act on its numbers, before the user finishes the sentence.
+        // The mic first (what's said while connecting is kept, and sent when Gemini is ready), then a look
+        // at what's in front while it connects: the agent knows what "this" is before the user finishes the sentence.
         if !textOnly { try startAudio() }
         setUpWorker()
-        toolQ.async { [weak self] in
-            guard let self else { return }
-            self.greeting = self.hands.whatsInFront()
-            do { try self.connect() } catch { self.main { self.onError?(error.localizedDescription) } }
+        lookUntil = .now() + 1.5
+        DispatchQueue.global(qos: .userInitiated).async(group: looking) { [self] in
+            let seen = hands.whatsInFront()
+            lock.lock(); greeting = seen; lock.unlock()
         }
+        let now = Date()
+        lock.lock(); awaySince = now; lock.unlock()
+        giveUpLater(since: now)
+        netQ.async { [weak self] in self?.connect() }
     }
 
     private func setUpWorker() {
@@ -95,32 +115,73 @@ final class GeminiLive {
         worker.warmUp()
     }
 
-    private var reconnects = 0
     /// Google ends a Live connection after ~10 minutes (goAway first) or it may drop: reconnect,
-    /// resuming the same conversation; the mic keeps running.
-    private func reconnect(_ why: String) {
-        lock.lock(); let wasStopped = stopped; ready = false; lock.unlock()
-        guard !wasStopped else { return }
-        reconnects += 1
-        guard reconnects <= 3 else { main { self.onError?("Gemini: \(why)") }; return }
-        Self.trace("reconnecting (\(why))")
-        let old = ws
+    /// resuming the same conversation. The mic keeps running and what it hears waits for the new session.
+    private func reconnect(_ old: URLSessionWebSocketTask, _ why: String) {
+        // A bad key or model won't get better, so say so soon. Before the first session, "you're offline"
+        // shouldn't take long either. Otherwise keep trying until giveUpLater ends it.
+        let status = (old.response as? HTTPURLResponse)?.statusCode ?? 0
+        let refused = [.invalidFramePayloadData, .policyViolation].contains(old.closeCode) || (400..<500).contains(status)
+        lock.lock()
+        guard !stopped, old === ws else { lock.unlock(); return }   // already dealt with
+        // Turned down while resuming: the old conversation may have expired. Start a new one, or every
+        // session would fail until the handle is 10 minutes old.
+        if !ready, old.closeCode != .invalid { Self.resumeHandle = nil }
+        let limit = refused && !ready ? 3 : wasReady ? Int.max : 6
         ws = nil
-        old?.cancel(with: .goingAway, reason: nil)
-        do { try connect() } catch { main { self.onError?("\(error)") } }
+        ready = false
+        let now = Date(), newlyAway = awaySince == nil
+        if newlyAway { awaySince = now }
+        tries += 1
+        trouble = why
+        let n = tries
+        if n > limit { awaySince = nil }   // giving up
+        lock.unlock()
+        old.cancel(with: .goingAway, reason: nil)
+        guard n <= limit else { main { self.onError?("Gemini: \(why)") }; return }
+        if newlyAway { giveUpLater(since: now) }
+        let wait = n == 1 ? 0 : min(2, 0.25 * pow(2, Double(n - 2)))   // at once, then 0.25, 0.5, 1, 2, 2… s
+        Self.trace("reconnecting in \(wait) s (\(why))")
+        netQ.asyncAfter(deadline: .now() + wait) { [weak self] in self?.connect() }
     }
 
-    private func connect() throws {
+    /// Still no session after a while, whatever the tries are doing: tell the user.
+    private func giveUpLater(since: Date) {
+        netQ.asyncAfter(deadline: .now() + Self.patience) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            guard !self.stopped, self.awaySince == since else { self.lock.unlock(); return }
+            let task = self.ws
+            self.ws = nil
+            self.awaySince = nil
+            let why = self.trouble
+            self.lock.unlock()
+            task?.cancel()
+            self.main { self.onError?("Gemini: \(why)") }
+        }
+    }
+
+    private func connect() {
         let key = ((try? String(contentsOf: Self.keyURL, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { throw VoiceEngine.VoiceError("Add a Gemini API key to ~/.config/cute-touch/gemini.key") }
+        guard !key.isEmpty else { main { self.onError?("Add a Gemini API key to ~/.config/cute-touch/gemini.key") }; return }
         var req = URLRequest(url: URL(string: Self.endpoint)!)
         req.setValue(key, forHTTPHeaderField: "x-goog-api-key")
         let task = urlSession.webSocketTask(with: req)
         task.maximumMessageSize = 32 << 20
+        lock.lock()
+        guard !stopped, awaySince != nil else { lock.unlock(); return }   // over while this try was waiting
         ws = task
+        lock.unlock()
         task.resume()
         receive(task)
-        send(setupMessage())
+        // The setup says what's on screen, so it waits for the look, but not for long. Without it Gemini
+        // is told nothing about the screen, and looks for itself when it needs to.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            _ = self.looking.wait(timeout: self.lookUntil)
+            guard let s = Self.json(self.setupMessage()) else { return }
+            self.sendQ.async { task.send(.string(s)) { _ in } }
+        }
     }
 
     /// No mic or speaker: requests come in with sendText (tests, typed requests).
@@ -145,9 +206,13 @@ final class GeminiLive {
 
     func stop() {
         Self.trace("session stop")
-        lock.lock(); stopped = true; ready = false; lock.unlock()
-        ws?.cancel(with: .goingAway, reason: nil)
+        lock.lock()
+        stopped = true; ready = false
+        let task = ws
         ws = nil
+        waiting = []; waitingAudio = []; waitingSize = 0
+        lock.unlock()
+        task?.cancel(with: .goingAway, reason: nil)
         hands.stop()
         worker.stop()
         player?.stop()
@@ -155,6 +220,12 @@ final class GeminiLive {
         engine?.stop()
         engine = nil
         player = nil
+    }
+
+    /// Say this sentence of a drawing's explanation.
+    func narrate(_ sentence: String) {
+        shown = false
+        send(["realtimeInput": ["text": "[From the illustrator, not the user. The next part is appearing now. Say exactly this out loud, warmly, and nothing else; no tools.] \(sentence)"]])
     }
 
     /// Stop talking and stop the current step (the user said stop, or pressed Esc twice).
@@ -169,6 +240,8 @@ final class GeminiLive {
     private var model: String { UserDefaults.standard.string(forKey: "GeminiModel") ?? "gemini-4-live" }
 
     private func setupMessage() -> [String: Any] {
+        // Only for the first session: by the next one the user may have something else in front.
+        lock.lock(); let greeting = wasReady ? "" : self.greeting, handle = Self.resumeHandle, at = Self.resumeAt; lock.unlock()
         var setup: [String: Any] = [
             "model": "models/\(model)",
             "generationConfig": ["responseModalities": ["AUDIO"]],
@@ -178,7 +251,7 @@ final class GeminiLive {
             "outputAudioTranscription": [String: Any](),
         ]
         var resumption: [String: Any] = [:]
-        if let h = Self.resumeHandle, Date().timeIntervalSince(Self.resumeAt) < 600 { resumption["handle"] = h }
+        if let h = handle, Date().timeIntervalSince(at) < 600 { resumption["handle"] = h }
         setup["sessionResumption"] = resumption
         return ["setup": setup]
     }
@@ -249,6 +322,10 @@ final class GeminiLive {
     - The worker shows its own progress and result on the screen. After do_task, stay silent: no "I'm on it", no guesses about how it's going.
     - The user adds or corrects something, or answers its question ("yes, send it")? Call do_task again with what they said. They want it \
     to stop? stop_task.
+    - Drawing and writing on their screen is yours, and you can do it: explaining something, or asked to draw, sketch, annotate or write on \
+    the screen? Call draw at once, without asking first. A gifted illustrator draws it live with a pen, a laser pointer, labels and real pictures, and \
+    gives you the sentences to say with it. Changing the drawing is draw again. Never say you can't draw, annotate or show pictures.
+    - "Close the tab" or "close the window" is key cmd+w, once. Quit an app only when they ask for the app to be quit or closed.
     - Didn't catch it, or it was only noise or someone else talking? Do nothing. A real request with something missing? Ask one short question.
 
     How you answer:
@@ -263,6 +340,7 @@ final class GeminiLive {
       open <app|url> [--front]   --front when they want to see it     quit <app>     look [--app front]     look menubar     apps
       click <n or "exact name">     type [n] "text" [press <keys>…]     set <n> <value|50%|on|off>     key <combo>… [xN]
       scroll [n] up|down [k]     menu [name…]     wait "text" [secs]     read <n>     find "text"
+      point <n> "text"   an arrow at n with your words     highlight <n>     spotlight <n>     note "text"     clear   remove those marks
     Join steps you can already see: click 5 then set 7 80. Slow? wait "Done" 60.
     When a step finishes a request and the user can see it happened, a short show is enough, with the screen line as proof.
     Understand Hindi and Hinglish; reply in English.
@@ -271,6 +349,11 @@ final class GeminiLive {
     static let duoTools: [[String: Any]] = [
         ["name": "do_task", "description": "Hand a task to the worker, or add to the one it's doing. Returns at once; the worker shows the result itself.",
          "parameters": ["type": "OBJECT", "properties": ["task": ["type": "STRING", "description": "what the user wants, complete, with exact names and wording"]], "required": ["task"]]],
+        ["name": "draw", "description": "Draw on the user's screen: explain something with a picture, sketch, write by hand, insert real pictures, or mark up what's on their screen with a pen or laser. Returns at once.",
+         "parameters": ["type": "OBJECT", "properties": [
+            "what": ["type": "STRING", "description": "what to draw or explain, complete, with how they want it (pen, laser, photos, simple, for a child…); for a change, what to change"],
+            "over_screen": ["type": "BOOLEAN", "description": "true to draw over what's on their screen now (circle this, show me where, annotate this page); false for a drawing of its own"]], "required": ["what"]]],
+        ["name": "clear_drawing", "description": "Take the drawing off the screen.", "parameters": ["type": "OBJECT", "properties": [String: Any]()]],
         ["name": "stop_task", "description": "Stop the worker's current task.", "parameters": ["type": "OBJECT", "properties": [String: Any]()]],
     ]
 
@@ -294,14 +377,48 @@ final class GeminiLive {
 
     // MARK: websocket
 
-    private func send(_ obj: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: obj), let s = String(data: data, encoding: .utf8) else { return }
-        sendQ.async { [weak self] in self?.ws?.send(.string(s)) { _ in } }
+    private static func json(_ obj: [String: Any]) -> String? {
+        (try? JSONSerialization.data(withJSONObject: obj)).flatMap { String(data: $0, encoding: .utf8) }
     }
+
+    /// Now, or as soon as there's a session.
+    private func send(_ obj: [String: Any], audio: Bool = false) {
+        guard let s = Self.json(obj) else { return }
+        lock.lock(); defer { lock.unlock() }
+        guard !stopped else { return }
+        if ready, let task = ws {
+            sendQ.async { task.send(.string(s)) { _ in } }
+        } else if audio {
+            waitingAudio.append(s)
+            waitingSize += s.utf8.count
+            // About 30 s, more than it ever waits (see patience).
+            while waitingSize > 1_400_000 { waitingSize -= waitingAudio.removeFirst().utf8.count }
+        } else {
+            waiting.append(s)
+        }
+    }
+
+    /// Gemini is ready: first what was waiting, in order, then whatever comes next.
+    private func sessionReady() {
+        lock.lock(); defer { lock.unlock() }
+        guard !stopped, let task = ws else { return }
+        let held = waiting + waitingAudio
+        waiting = []; waitingAudio = []; waitingSize = 0
+        ready = true; wasReady = true
+        awaySince = nil; tries = 0
+        sendQ.async { [weak self] in
+            for s in held {
+                guard let self, self.isCurrent(task) else { return }
+                task.send(.string(s)) { _ in }
+            }
+        }
+    }
+
+    private func isCurrent(_ task: URLSessionWebSocketTask) -> Bool { lock.lock(); defer { lock.unlock() }; return task === ws }
 
     private func receive(_ task: URLSessionWebSocketTask) {
         task.receive { [weak self] result in
-            guard let self, task === self.ws else { return }   // an old connection
+            guard let self, self.isCurrent(task) else { return }   // an old connection
             switch result {
             case .success(let m):
                 var data: Data?
@@ -310,29 +427,25 @@ final class GeminiLive {
                 case .string(let s): data = s.data(using: .utf8)
                 @unknown default: break
                 }
-                if let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { self.handle(obj) }
+                if let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { self.handle(obj, from: task) }
                 self.receive(task)
             case .failure(let e):
-                self.lock.lock(); let wasStopped = self.stopped; self.lock.unlock()
-                if !wasStopped {
-                    let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? e.localizedDescription
-                    Self.trace("connection lost: \(reason)")
-                    self.reconnect(reason)
-                }
+                let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? e.localizedDescription
+                Self.trace("connection lost: \(reason)")
+                self.reconnect(task, reason)
             }
         }
     }
 
     private func main(_ f: @escaping () -> Void) { DispatchQueue.main.async(execute: f) }
 
-    private func handle(_ m: [String: Any]) {
+    private func handle(_ m: [String: Any], from task: URLSessionWebSocketTask) {
         if m["setupComplete"] != nil {
-            lock.lock(); ready = true; lock.unlock()
-            reconnects = 0
+            sessionReady()
             main { self.onReady?() }
         }
         if let u = m["sessionResumptionUpdate"] as? [String: Any], let h = u["newHandle"] as? String, !h.isEmpty {
-            Self.resumeHandle = h; Self.resumeAt = Date()
+            lock.lock(); Self.resumeHandle = h; Self.resumeAt = Date(); lock.unlock()
         }
         if let sc = m["serverContent"] as? [String: Any] {
             if let t = (sc["inputTranscription"] as? [String: Any])?["text"] as? String, !t.isEmpty {
@@ -371,7 +484,7 @@ final class GeminiLive {
             for c in calls { runTool(c) }
         }
         if m["toolCallCancellation"] != nil { hands.cancelCurrent() }
-        if let g = m["goAway"] as? [String: Any] { Self.trace("goAway \(g)"); reconnect("goAway") }
+        if let g = m["goAway"] as? [String: Any] { Self.trace("goAway \(g)"); reconnect(task, "goAway") }
         if let e = m["error"] { Self.trace("error \(e)"); main { self.onError?("Gemini: \(e)") } }
     }
 
@@ -425,6 +538,28 @@ final class GeminiLive {
             flushSpeech()   // it's on screen now: don't also read it out
             main { self.onShow?(text) }
             respond("shown")
+        case "draw":
+            let what = (args["what"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !what.isEmpty else { respond("Draw what?"); return }
+            let over = args["over_screen"] as? Bool == true
+            shown = true   // quiet until the first step is there to talk about
+            Self.trace("draw\(over ? " over the screen" : ""): \(what)")
+            respond("It's being drawn. You'll be given each sentence to say as it appears. Say nothing until then.")
+            let words = userText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let request = what + (words.isEmpty ? "" : "\n(Their own words, as heard: “\(words)”)")
+            toolQ.async {
+                var picture: Data?
+                if over {
+                    let (text, jpeg) = self.hands.see(screen: true)
+                    guard let jpeg else { self.main { self.onShow?("I couldn't look at the screen to draw on it.") }; Self.trace("draw: no picture: \(text.prefix(120))"); return }
+                    picture = jpeg
+                }
+                self.lock.lock(); let over = self.stopped; self.lock.unlock()
+                if !over { self.main { self.onDraw?(request, picture) } }
+            }
+        case "clear_drawing":
+            main { self.onDraw?("", nil) }
+            respond("The drawing is gone.")
         case "see":
             let whole = (args["screen"] as? Bool) == true
             main { self.onToolStart?("see") }
@@ -505,7 +640,7 @@ final class GeminiLive {
 
     /// Mic audio -> 16 kHz 16-bit mono -> Gemini.
     private func mic(_ buf: AVAudioPCMBuffer) {
-        lock.lock(); let ok = ready && !stopped; lock.unlock()
+        lock.lock(); let ok = !stopped; lock.unlock()
         guard ok, let src = buf.floatChannelData?[0], buf.frameLength > 0 else { return }
         let rate = buf.format.sampleRate
         guard let mono = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1),
@@ -528,7 +663,7 @@ final class GeminiLive {
         }
         guard out.frameLength > 0, let samples = out.int16ChannelData?[0] else { return }
         let data = Data(bytes: samples, count: Int(out.frameLength) * 2)
-        send(["realtimeInput": ["audio": ["data": data.base64EncodedString(), "mimeType": "audio/pcm;rate=16000"]]])
+        send(["realtimeInput": ["audio": ["data": data.base64EncodedString(), "mimeType": "audio/pcm;rate=16000"]]], audio: true)
     }
 
     /// Gemini's voice: 24 kHz 16-bit mono PCM.

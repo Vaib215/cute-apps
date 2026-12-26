@@ -25,6 +25,7 @@ final class VoiceController {
     private var engine: VoiceEngine?
     // Gemini Live backend (VoiceBackend = gemini, the default once ~/.config/cute-touch/gemini.key exists).
     private var gemini: GeminiLive?
+    private let illustrator = Illustrator()
     private var geminiSpeaking = false
     private var toolsRunning = 0
     private var useGemini: Bool {
@@ -211,6 +212,7 @@ final class VoiceController {
     /// Hard stop: agent, speech, drawings, mic.
     func stopAll(reason: String) {
         GeminiLive.trace("stopped: \(reason)")
+        illustrator.clear()
         if let g = gemini {
             g.interrupt(); g.stop(); gemini = nil
             toolsRunning = 0; geminiSpeaking = false
@@ -252,7 +254,7 @@ final class VoiceController {
         // Gemini keeps listening longer: with no panel, the panda's glow is the only sign the mic is on.
         let quiet: TimeInterval = useGemini ? (awaitingAnswer ? 60 : 30) : (awaitingAnswer ? 30 : 10)
         idleTimer = Timer.scheduledTimer(withTimeInterval: quiet, repeats: false) { [weak self] _ in
-            guard let self, self.active, !self.taskRunning, !self.geminiSpeaking, !(self.engine?.isSpeaking ?? false) else { self?.armIdle(); return }
+            guard let self, self.active, !self.taskRunning, !self.geminiSpeaking, !self.illustrator.active, !(self.engine?.isSpeaking ?? false) else { self?.armIdle(); return }
             GeminiLive.trace("mic off: \(Int(quiet)) s quiet")
             NSSound(named: "Pop")?.play()   // heard, so a closed mic isn't a surprise
             self.finishSoon(after: 0.5)
@@ -285,6 +287,7 @@ final class VoiceController {
         g.onUserStart = { [weak self] in
             guard let self, self.active else { return }
             self.onBounce?()
+            self.illustrator.hush()
             self.replyFade?.cancel()
             if self.caption.isQuestion { self.tellOnScreen("") }   // they're answering it
             self.lastTold = ""
@@ -324,17 +327,31 @@ final class VoiceController {
             self.awaitingAnswer = text.hasSuffix("?")
             self.armIdle()
         }
+        g.onDraw = { [weak self, weak g] what, picture in
+            guard let self, self.active else { return }
+            if what.isEmpty { self.illustrator.clear(); return }
+            self.illustrator.say = g?.textOnly == false ? { [weak g] in g?.narrate($0) } : nil
+            self.illustrator.onEnd = { [weak self] problem in
+                guard let self, self.active else { return }
+                if let problem { self.showReply(problem) }
+                self.armIdle()
+            }
+            self.illustrator.draw(what, screen: picture)
+            self.armIdle()
+        }
         // What Gemini says is heard, not written: only show() answers go on screen (its live
         // transcript also carries junk like ids).
         g.onSpeech = { [weak self] s in self?.spokeQuestion = s.hasSuffix("?") }
         g.onSpeaking = { [weak self] on in
             guard let self, self.active else { return }
             self.geminiSpeaking = on
+            self.illustrator.speaking(on)
             self.caption.mode = on ? .speaking : (self.taskRunning ? .working : .listening)
             self.armIdle()
         }
         g.onTurnComplete = { [weak self] in
             guard let self, self.active else { return }
+            self.illustrator.turnComplete()
             if self.toolsRunning == 0 {
                 self.taskRunning = false
                 self.caption.busyWorkers = []
@@ -420,22 +437,34 @@ final class VoiceController {
             ?? Bundle.main.resourceURL!.appendingPathComponent("agent/cute-agent.py").path
     }
 
-    /// Start the runner if it isn't answering.
+    private var runner: Process?
+    private var runnerStarted = Date.distantPast
+
+    /// Start the runner if it isn't answering. It quits by itself after a long unused spell, and when we're gone.
     private func ensureAgent() {
         var req = URLRequest(url: base.appendingPathComponent("health"))
         req.timeoutInterval = 0.5
         URLSession.shared.dataTask(with: req) { [weak self] _, resp, _ in
-            guard let self, (resp as? HTTPURLResponse)?.statusCode != 200 else { return }
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            p.arguments = ["-I", self.agentScript]
-            var env = ProcessInfo.processInfo.environment
-            env["PATH"] = (env["PATH"] ?? "") + ":/opt/homebrew/bin:\(NSHomeDirectory())/.local/bin"
-            p.environment = env
-            p.standardOutput = FileHandle.nullDevice
-            p.standardError = FileHandle.nullDevice
-            try? p.run()
+            guard (resp as? HTTPURLResponse)?.statusCode != 200 else { return }
+            DispatchQueue.main.async { self?.startAgent() }
         }.resume()
+    }
+
+    private func startAgent() {
+        // Every failed request asks for a runner: don't start another while one is starting or can't start.
+        guard runner?.isRunning != true, Date().timeIntervalSince(runnerStarted) > 1 else { return }
+        runnerStarted = Date()
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        p.arguments = ["-I", agentScript]
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = (env["PATH"] ?? "") + ":/opt/homebrew/bin:\(NSHomeDirectory())/.local/bin"
+        env["CUTE_AGENT_APP_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+        p.environment = env
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        runner = p
     }
 
     private func post(_ path: String, _ body: [String: String]?) {
@@ -444,16 +473,23 @@ final class VoiceController {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body ?? [:])
         req.timeoutInterval = 5
-        // The runner may still be starting: retry a few times.
-        func send(_ tries: Int) {
-            URLSession.shared.dataTask(with: req) { _, resp, err in
-                if (err != nil || resp == nil), tries > 0 {
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) { send(tries - 1) }
+        // A new task or a stop replaces what's still waiting for the runner, so a stopped command can't arrive late.
+        if path != "/steer" { postRound += 1 }
+        let round = postRound
+        // The runner may still be starting (over 2 s on a slow Mac), or be gone: retry for a while.
+        let deadline = Date() + 10
+        func send() {
+            URLSession.shared.dataTask(with: req) { [weak self] _, resp, err in
+                if err != nil || resp == nil, Date() < deadline {
+                    self?.ensureAgent()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { if self?.postRound == round { send() } }
                 }
             }.resume()
         }
-        send(8)
+        send()
     }
+
+    private var postRound = 0
 
     private lazy var sseSession: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -462,7 +498,7 @@ final class VoiceController {
         return URLSession(configuration: cfg, delegate: SSEDelegate(self), delegateQueue: .main)
     }()
 
-    private func connectEvents(retries: Int = 10) {
+    private func connectEvents(retries: Int = 20) {
         events?.cancel()
         eventsBuffer = Data()
         var req = URLRequest(url: base.appendingPathComponent("events"))
@@ -476,6 +512,7 @@ final class VoiceController {
 
     fileprivate func sseFailed() {
         guard active, sseRetries > 0 else { return }
+        ensureAgent()
         let left = sseRetries - 1
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.connectEvents(retries: left) }
     }

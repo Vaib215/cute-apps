@@ -32,6 +32,7 @@ import AppKit
         g.onToolEnd = { busy = max(0, busy - 1); if busy == 0 { soon(6) } }
         g.onStep = { say("  \($0)") }
         g.onShow = { shown = true; say("SHOW \($0)"); soon(lines.isEmpty ? 0.3 : 1) }
+        g.onDraw = { what, picture in shown = true; say("DRAW\(picture == nil ? "" : " over the screen"): \(what)"); soon(6) }
         g.onSpeech = { s in if s.hasSuffix("?") || s.hasSuffix(".") { say("SAID \(s)") }; ending?.cancel() }
         g.onTurnComplete = { if busy == 0, shown { soon(1.5) } else { soon(6) } }
         g.onError = { say("ERROR \($0)"); exit(1) }
