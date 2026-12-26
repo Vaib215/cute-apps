@@ -25,6 +25,7 @@ final class VoiceController {
     private var engine: VoiceEngine?
     // Gemini Live backend (VoiceBackend = gemini, the default once ~/.config/cute-touch/gemini.key exists).
     private var gemini: GeminiLive?
+    private let board = DrawingBoard()
     private var geminiSpeaking = false
     private var toolsRunning = 0
     private var useGemini: Bool {
@@ -213,6 +214,7 @@ final class VoiceController {
         GeminiLive.trace("stopped: \(reason)")
         if let g = gemini {
             g.interrupt(); g.stop(); gemini = nil
+            board.clear()
             toolsRunning = 0; geminiSpeaking = false
             _ = try? Process.run(URL(fileURLWithPath: GeminiLive.cutePath), arguments: ["clear"])
         } else {
@@ -322,6 +324,11 @@ final class VoiceController {
             guard let self, self.active else { return }
             self.showReply(text)
             self.awaitingAnswer = text.hasSuffix("?")
+            self.armIdle()
+        }
+        g.onDraw = { [weak self] d in
+            guard let self, self.active else { return }
+            self.board.show(d)
             self.armIdle()
         }
         // What Gemini says is heard, not written: only show() answers go on screen (its live

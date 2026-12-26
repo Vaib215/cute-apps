@@ -15,6 +15,7 @@ final class GeminiLive {
     var onToolEnd: (() -> Void)?
     var onStep: ((String) -> Void)?              // a finished step, in plain words
     var onShow: ((String) -> Void)?              // an answer for the panel
+    var onDraw: ((Drawing) -> Void)?             // a diagram for the screen (empty: take it away)
     var onSpeech: ((String) -> Void)?            // what Gemini is saying out loud (so far)
     var onSpeaking: ((Bool) -> Void)?
     var onTurnComplete: (() -> Void)?
@@ -123,6 +124,9 @@ final class GeminiLive {
         let refused = [.invalidFramePayloadData, .policyViolation].contains(old.closeCode) || (400..<500).contains(status)
         lock.lock()
         guard !stopped, old === ws else { lock.unlock(); return }   // already dealt with
+        // Turned down while resuming: the old conversation may have expired. Start a new one, or every
+        // session would fail until the handle is 10 minutes old.
+        if !ready, old.closeCode != .invalid { Self.resumeHandle = nil }
         let limit = refused && !ready ? 3 : wasReady ? Int.max : 6
         ws = nil
         ready = false
@@ -231,7 +235,7 @@ final class GeminiLive {
 
     private func setupMessage() -> [String: Any] {
         // Only for the first session: by the next one the user may have something else in front.
-        lock.lock(); let greeting = wasReady ? "" : self.greeting; lock.unlock()
+        lock.lock(); let greeting = wasReady ? "" : self.greeting, handle = Self.resumeHandle, at = Self.resumeAt; lock.unlock()
         var setup: [String: Any] = [
             "model": "models/\(model)",
             "generationConfig": ["responseModalities": ["AUDIO"]],
@@ -241,7 +245,7 @@ final class GeminiLive {
             "outputAudioTranscription": [String: Any](),
         ]
         var resumption: [String: Any] = [:]
-        if let h = Self.resumeHandle, Date().timeIntervalSince(Self.resumeAt) < 600 { resumption["handle"] = h }
+        if let h = handle, Date().timeIntervalSince(at) < 600 { resumption["handle"] = h }
         setup["sessionResumption"] = resumption
         return ["setup": setup]
     }
@@ -276,6 +280,7 @@ final class GeminiLive {
     - Show a finished task with status "done" and the screen line that proves it in proof.
     - "Held" means the user has to say yes first: ask them out loud, exactly what will happen, then run the same command again.
     - Speech may mishear names ("D3 code" is "T3 Code"). If an app isn't found, run apps and use the closest name.
+    - Asked to draw, sketch or explain with a picture? Use the draw tool: boxes, circles, arrows and labels. Never say you can't.
     - Battery, volume, Wi-Fi: "look menubar". Pictures, colours, charts, or an app whose look is nearly empty: the see tool.
     - Writing something new (a note, a document): make a new one first (key cmd+n) and type there; never type over \
     existing content unless asked.
@@ -312,11 +317,16 @@ final class GeminiLive {
     - The worker shows its own progress and result on the screen. After do_task, stay silent: no "I'm on it", no guesses about how it's going.
     - The user adds or corrects something, or answers its question ("yes, send it")? Call do_task again with what they said. They want it \
     to stop? stop_task.
+    - Drawing and writing on their screen is yours, and you can do it: explaining something, or asked to draw, sketch, annotate or write on \
+    the screen? Use the draw tool: a real diagram of boxes, circles, arrows and labels, not one block of text. To mark something in a \
+    window, look first, then point or highlight it. Never say you can't draw or annotate.
+    - "Close the tab" or "close the window" is key cmd+w, once. Quit an app only when they ask for the app to be quit or closed.
     - Didn't catch it, or it was only noise or someone else talking? Do nothing. A real request with something missing? Ask one short question.
 
     How you answer:
     - Results and information go on screen with the show tool (a few words, or up to 5 short lines), once, and then you say nothing.
-    - Speak only to ask the user something, to warn them, or when they ask you to say or read something. Short, in English.
+    - Speak only to ask the user something, to warn them, or when they ask you to say or read something. Short, in English. With a drawing \
+    you may also say what it shows, in two or three short sentences.
     - Never say or show that something is being done or was done unless a tool result says so.
     - Questions you know the answer to: show it. Never mention tools, the worker, commands or element numbers.
 
@@ -326,6 +336,7 @@ final class GeminiLive {
       open <app|url> [--front]   --front when they want to see it     quit <app>     look [--app front]     look menubar     apps
       click <n or "exact name">     type [n] "text" [press <keys>…]     set <n> <value|50%|on|off>     key <combo>… [xN]
       scroll [n] up|down [k]     menu [name…]     wait "text" [secs]     read <n>     find "text"
+      point <n> "text"   an arrow at n with your words     highlight <n>     spotlight <n>     note "text"     clear   remove those marks
     Join steps you can already see: click 5 then set 7 80. Slow? wait "Done" 60.
     When a step finishes a request and the user can see it happened, a short show is enough, with the screen line as proof.
     Understand Hindi and Hinglish; reply in English.
@@ -345,6 +356,18 @@ final class GeminiLive {
         ["name": "see",
          "description": "Look at the screen as a picture: a screenshot with element numbers drawn on it, plus the numbered lines.",
          "parameters": ["type": "OBJECT", "properties": ["screen": ["type": "BOOLEAN", "description": "the whole screen instead of the current app's window"]]]],
+        ["name": "draw",
+         "description": "Draw a diagram on the user's screen. Positions are 0-100 across and down a wide card; x,y is the middle of a shape, or where an arrow starts. Leave gaps between shapes. Each call replaces the last drawing; no items removes it.",
+         "parameters": ["type": "OBJECT", "properties": [
+            "title": ["type": "STRING"],
+            "items": ["type": "ARRAY", "items": ["type": "OBJECT", "properties": [
+                "kind": ["type": "STRING", "enum": ["text", "box", "circle", "arrow", "line"]],
+                "x": ["type": "NUMBER"], "y": ["type": "NUMBER"],
+                "x2": ["type": "NUMBER", "description": "arrow and line: where it ends"], "y2": ["type": "NUMBER"],
+                "w": ["type": "NUMBER", "description": "width of a box, circle or text, default 22"], "h": ["type": "NUMBER", "description": "height, default 14"],
+                "text": ["type": "STRING", "description": "a few words, written in or on it"],
+                "color": ["type": "STRING", "enum": ["white", "yellow", "green", "blue", "red", "orange", "pink"]]],
+                "required": ["kind", "x", "y"]]]], "required": ["items"]]],
         ["name": "show",
          "description": "Show your answer or result as text on the user's screen. It is not spoken. Use it for every answer, then stay quiet. A task's result is only accepted with proof from the screen.",
          "parameters": ["type": "OBJECT", "properties": [
@@ -425,7 +448,7 @@ final class GeminiLive {
             main { self.onReady?() }
         }
         if let u = m["sessionResumptionUpdate"] as? [String: Any], let h = u["newHandle"] as? String, !h.isEmpty {
-            Self.resumeHandle = h; Self.resumeAt = Date()
+            lock.lock(); Self.resumeHandle = h; Self.resumeAt = Date(); lock.unlock()
         }
         if let sc = m["serverContent"] as? [String: Any] {
             if let t = (sc["inputTranscription"] as? [String: Any])?["text"] as? String, !t.isEmpty {
@@ -518,6 +541,12 @@ final class GeminiLive {
             flushSpeech()   // it's on screen now: don't also read it out
             main { self.onShow?(text) }
             respond("shown")
+        case "draw":
+            let d = Drawing(args), sent = (args["items"] as? [Any])?.count ?? 0
+            Self.trace("draw: \(d.items.count) of \(sent) items")
+            if sent > 0, d.items.isEmpty { respond("Nothing drawn: every item needs kind, x and y; arrows and lines also x2 and y2; text needs text."); return }
+            main { self.onDraw?(d) }
+            respond(d.items.isEmpty ? "The drawing is gone." : "It's on the user's screen\(d.items.count < sent ? ", without \(sent - d.items.count) items that weren't complete" : ""). Don't also show it.")
         case "see":
             let whole = (args["screen"] as? Bool) == true
             main { self.onToolStart?("see") }
