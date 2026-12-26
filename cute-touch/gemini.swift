@@ -15,7 +15,7 @@ final class GeminiLive {
     var onToolEnd: (() -> Void)?
     var onStep: ((String) -> Void)?              // a finished step, in plain words
     var onShow: ((String) -> Void)?              // an answer for the panel
-    var onDraw: ((Drawing) -> Void)?             // a diagram for the screen (empty: take it away)
+    var onDraw: ((String, Data?) -> Void)?       // draw this (over this picture of the screen); empty: take the drawing away
     var onSpeech: ((String) -> Void)?            // what Gemini is saying out loud (so far)
     var onSpeaking: ((Bool) -> Void)?
     var onTurnComplete: (() -> Void)?
@@ -222,6 +222,12 @@ final class GeminiLive {
         player = nil
     }
 
+    /// Say this sentence of a drawing's explanation.
+    func narrate(_ sentence: String) {
+        shown = false
+        send(["realtimeInput": ["text": "[From the illustrator, not the user. The next part is appearing now. Say exactly this out loud, warmly, and nothing else; no tools.] \(sentence)"]])
+    }
+
     /// Stop talking and stop the current step (the user said stop, or pressed Esc twice).
     func interrupt() {
         hands.cancelCurrent()
@@ -280,7 +286,6 @@ final class GeminiLive {
     - Show a finished task with status "done" and the screen line that proves it in proof.
     - "Held" means the user has to say yes first: ask them out loud, exactly what will happen, then run the same command again.
     - Speech may mishear names ("D3 code" is "T3 Code"). If an app isn't found, run apps and use the closest name.
-    - Asked to draw, sketch or explain with a picture? Use the draw tool: boxes, circles, arrows and labels. Never say you can't.
     - Battery, volume, Wi-Fi: "look menubar". Pictures, colours, charts, or an app whose look is nearly empty: the see tool.
     - Writing something new (a note, a document): make a new one first (key cmd+n) and type there; never type over \
     existing content unless asked.
@@ -318,15 +323,14 @@ final class GeminiLive {
     - The user adds or corrects something, or answers its question ("yes, send it")? Call do_task again with what they said. They want it \
     to stop? stop_task.
     - Drawing and writing on their screen is yours, and you can do it: explaining something, or asked to draw, sketch, annotate or write on \
-    the screen? Use the draw tool: a real diagram of boxes, circles, arrows and labels, not one block of text. To mark something in a \
-    window, look first, then point or highlight it. Never say you can't draw or annotate.
+    the screen? Call draw at once, without asking first. A gifted illustrator draws it live with a pen, a laser pointer, labels and real pictures, and \
+    gives you the sentences to say with it. Changing the drawing is draw again. Never say you can't draw, annotate or show pictures.
     - "Close the tab" or "close the window" is key cmd+w, once. Quit an app only when they ask for the app to be quit or closed.
     - Didn't catch it, or it was only noise or someone else talking? Do nothing. A real request with something missing? Ask one short question.
 
     How you answer:
     - Results and information go on screen with the show tool (a few words, or up to 5 short lines), once, and then you say nothing.
-    - Speak only to ask the user something, to warn them, or when they ask you to say or read something. Short, in English. With a drawing \
-    you may also say what it shows, in two or three short sentences.
+    - Speak only to ask the user something, to warn them, or when they ask you to say or read something. Short, in English.
     - Never say or show that something is being done or was done unless a tool result says so.
     - Questions you know the answer to: show it. Never mention tools, the worker, commands or element numbers.
 
@@ -345,6 +349,11 @@ final class GeminiLive {
     static let duoTools: [[String: Any]] = [
         ["name": "do_task", "description": "Hand a task to the worker, or add to the one it's doing. Returns at once; the worker shows the result itself.",
          "parameters": ["type": "OBJECT", "properties": ["task": ["type": "STRING", "description": "what the user wants, complete, with exact names and wording"]], "required": ["task"]]],
+        ["name": "draw", "description": "Draw on the user's screen: explain something with a picture, sketch, write by hand, insert real pictures, or mark up what's on their screen with a pen or laser. Returns at once.",
+         "parameters": ["type": "OBJECT", "properties": [
+            "what": ["type": "STRING", "description": "what to draw or explain, complete, with how they want it (pen, laser, photos, simple, for a child…); for a change, what to change"],
+            "over_screen": ["type": "BOOLEAN", "description": "true to draw over what's on their screen now (circle this, show me where, annotate this page); false for a drawing of its own"]], "required": ["what"]]],
+        ["name": "clear_drawing", "description": "Take the drawing off the screen.", "parameters": ["type": "OBJECT", "properties": [String: Any]()]],
         ["name": "stop_task", "description": "Stop the worker's current task.", "parameters": ["type": "OBJECT", "properties": [String: Any]()]],
     ]
 
@@ -356,18 +365,6 @@ final class GeminiLive {
         ["name": "see",
          "description": "Look at the screen as a picture: a screenshot with element numbers drawn on it, plus the numbered lines.",
          "parameters": ["type": "OBJECT", "properties": ["screen": ["type": "BOOLEAN", "description": "the whole screen instead of the current app's window"]]]],
-        ["name": "draw",
-         "description": "Draw a diagram on the user's screen. Positions are 0-100 across and down a wide card; x,y is the middle of a shape, or where an arrow starts. Leave gaps between shapes. Each call replaces the last drawing; no items removes it.",
-         "parameters": ["type": "OBJECT", "properties": [
-            "title": ["type": "STRING"],
-            "items": ["type": "ARRAY", "items": ["type": "OBJECT", "properties": [
-                "kind": ["type": "STRING", "enum": ["text", "box", "circle", "arrow", "line"]],
-                "x": ["type": "NUMBER"], "y": ["type": "NUMBER"],
-                "x2": ["type": "NUMBER", "description": "arrow and line: where it ends"], "y2": ["type": "NUMBER"],
-                "w": ["type": "NUMBER", "description": "width of a box, circle or text, default 22"], "h": ["type": "NUMBER", "description": "height, default 14"],
-                "text": ["type": "STRING", "description": "a few words, written in or on it"],
-                "color": ["type": "STRING", "enum": ["white", "yellow", "green", "blue", "red", "orange", "pink"]]],
-                "required": ["kind", "x", "y"]]]], "required": ["items"]]],
         ["name": "show",
          "description": "Show your answer or result as text on the user's screen. It is not spoken. Use it for every answer, then stay quiet. A task's result is only accepted with proof from the screen.",
          "parameters": ["type": "OBJECT", "properties": [
@@ -542,11 +539,27 @@ final class GeminiLive {
             main { self.onShow?(text) }
             respond("shown")
         case "draw":
-            let d = Drawing(args), sent = (args["items"] as? [Any])?.count ?? 0
-            Self.trace("draw: \(d.items.count) of \(sent) items")
-            if sent > 0, d.items.isEmpty { respond("Nothing drawn: every item needs kind, x and y; arrows and lines also x2 and y2; text needs text."); return }
-            main { self.onDraw?(d) }
-            respond(d.items.isEmpty ? "The drawing is gone." : "It's on the user's screen\(d.items.count < sent ? ", without \(sent - d.items.count) items that weren't complete" : ""). Don't also show it.")
+            let what = (args["what"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !what.isEmpty else { respond("Draw what?"); return }
+            let over = args["over_screen"] as? Bool == true
+            shown = true   // quiet until the first step is there to talk about
+            Self.trace("draw\(over ? " over the screen" : ""): \(what)")
+            respond("It's being drawn. You'll be given each sentence to say as it appears. Say nothing until then.")
+            let words = userText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let request = what + (words.isEmpty ? "" : "\n(Their own words, as heard: “\(words)”)")
+            toolQ.async {
+                var picture: Data?
+                if over {
+                    let (text, jpeg) = self.hands.see(screen: true)
+                    guard let jpeg else { self.main { self.onShow?("I couldn't look at the screen to draw on it.") }; Self.trace("draw: no picture: \(text.prefix(120))"); return }
+                    picture = jpeg
+                }
+                self.lock.lock(); let over = self.stopped; self.lock.unlock()
+                if !over { self.main { self.onDraw?(request, picture) } }
+            }
+        case "clear_drawing":
+            main { self.onDraw?("", nil) }
+            respond("The drawing is gone.")
         case "see":
             let whole = (args["screen"] as? Bool) == true
             main { self.onToolStart?("see") }

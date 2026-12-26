@@ -25,7 +25,7 @@ final class VoiceController {
     private var engine: VoiceEngine?
     // Gemini Live backend (VoiceBackend = gemini, the default once ~/.config/cute-touch/gemini.key exists).
     private var gemini: GeminiLive?
-    private let board = DrawingBoard()
+    private let illustrator = Illustrator()
     private var geminiSpeaking = false
     private var toolsRunning = 0
     private var useGemini: Bool {
@@ -212,9 +212,9 @@ final class VoiceController {
     /// Hard stop: agent, speech, drawings, mic.
     func stopAll(reason: String) {
         GeminiLive.trace("stopped: \(reason)")
+        illustrator.clear()
         if let g = gemini {
             g.interrupt(); g.stop(); gemini = nil
-            board.clear()
             toolsRunning = 0; geminiSpeaking = false
             _ = try? Process.run(URL(fileURLWithPath: GeminiLive.cutePath), arguments: ["clear"])
         } else {
@@ -254,7 +254,7 @@ final class VoiceController {
         // Gemini keeps listening longer: with no panel, the panda's glow is the only sign the mic is on.
         let quiet: TimeInterval = useGemini ? (awaitingAnswer ? 60 : 30) : (awaitingAnswer ? 30 : 10)
         idleTimer = Timer.scheduledTimer(withTimeInterval: quiet, repeats: false) { [weak self] _ in
-            guard let self, self.active, !self.taskRunning, !self.geminiSpeaking, !(self.engine?.isSpeaking ?? false) else { self?.armIdle(); return }
+            guard let self, self.active, !self.taskRunning, !self.geminiSpeaking, !self.illustrator.active, !(self.engine?.isSpeaking ?? false) else { self?.armIdle(); return }
             GeminiLive.trace("mic off: \(Int(quiet)) s quiet")
             NSSound(named: "Pop")?.play()   // heard, so a closed mic isn't a surprise
             self.finishSoon(after: 0.5)
@@ -287,6 +287,7 @@ final class VoiceController {
         g.onUserStart = { [weak self] in
             guard let self, self.active else { return }
             self.onBounce?()
+            self.illustrator.hush()
             self.replyFade?.cancel()
             if self.caption.isQuestion { self.tellOnScreen("") }   // they're answering it
             self.lastTold = ""
@@ -326,9 +327,16 @@ final class VoiceController {
             self.awaitingAnswer = text.hasSuffix("?")
             self.armIdle()
         }
-        g.onDraw = { [weak self] d in
+        g.onDraw = { [weak self, weak g] what, picture in
             guard let self, self.active else { return }
-            self.board.show(d)
+            if what.isEmpty { self.illustrator.clear(); return }
+            self.illustrator.say = g?.textOnly == false ? { [weak g] in g?.narrate($0) } : nil
+            self.illustrator.onEnd = { [weak self] problem in
+                guard let self, self.active else { return }
+                if let problem { self.showReply(problem) }
+                self.armIdle()
+            }
+            self.illustrator.draw(what, screen: picture)
             self.armIdle()
         }
         // What Gemini says is heard, not written: only show() answers go on screen (its live
@@ -337,11 +345,13 @@ final class VoiceController {
         g.onSpeaking = { [weak self] on in
             guard let self, self.active else { return }
             self.geminiSpeaking = on
+            self.illustrator.speaking(on)
             self.caption.mode = on ? .speaking : (self.taskRunning ? .working : .listening)
             self.armIdle()
         }
         g.onTurnComplete = { [weak self] in
             guard let self, self.active else { return }
+            self.illustrator.turnComplete()
             if self.toolsRunning == 0 {
                 self.taskRunning = false
                 self.caption.busyWorkers = []

@@ -78,6 +78,9 @@ drops, and the pattern of covers becomes a gesture. Gestures need nothing else: 
 - **Several things at once** (Claude Code): start with *"also…"* or *"meanwhile…"* while a task is running and a
   second one runs alongside it, with its own cursor colour.
 - Follow-ups keep the conversation going: *"yes, send it"*, *"the second one"*.
+- **It draws to explain:** *"explain photosynthesis by drawing"*, *"circle the number that dropped"*, *"show me a real one"*. Claude draws
+  live, on a board or straight over your screen, with a pen, a laser pointer that fades, labels and real pictures, while Gemini talks you
+  through it. *"Make it simpler"* changes the drawing; *"clear the drawing"*, "stop" or Esc twice removes it. Needs Gemini and Claude Code.
 - **Two minds:** Google's Gemini Live hears you in real time, talks, and does one-step things itself. Anything bigger goes to Claude
   Sonnet 5.6 through your own [Claude Code](https://claude.com/claude-code), which is better at using apps. Both work through
   [cute-desktop](https://github.com/Vaib215/skills/tree/main/cute-desktop) and the same checks in the app.
@@ -106,6 +109,7 @@ drops, and the pattern of covers becomes a gesture. Gestures need nothing else: 
 
 ```sh
 swiftc -parse-as-library brain.swift tests/braintest.swift -o build/braintest && build/braintest   # the safety rules
+swiftc -parse-as-library gemini.swift hands.swift brain.swift worker.swift drawing.swift voice/Voice.swift tests/drawtest.swift -o build/drawtest && build/drawtest   # the drawing board
 tests/bench.py <folder with "Cute Fixture.app"> now=<folder with ask and Contents/Helpers/cute-desktop>   # real requests, against
                                                     # the fixture app from skills/cute-desktop/tests
 ```
@@ -120,7 +124,8 @@ tests/bench.py <folder with "Cute Fixture.app"> now=<folder with ask and Content
   open. Speech is turned into text on your Mac.
 - **With Gemini,** your voice goes to Google while the mic is on, along with the text of the window in front when you start, the
   text of the windows it works in, and a screenshot when it needs to see one. There is no video of your screen. Google's terms for
-  your API key apply. Tasks handed to Claude Sonnet send the task and the windows it works in to Anthropic, through your Claude Code account.
+  your API key apply. Tasks handed to Claude Sonnet send the task and the windows it works in to Anthropic, through your Claude Code account. Drawings send your
+  request, and a screenshot if it draws over your screen; for pictures in a drawing, the search words go to Wikipedia.
 - Without voice commands there's no network access and nothing leaves your Mac. With Claude Code, what you
   say (as text) and what the agent reads on screen go to Anthropic through your own Claude Code
   account, like any Claude Code session. A log of each voice session stays on your Mac in
