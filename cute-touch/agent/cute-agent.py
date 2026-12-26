@@ -15,7 +15,9 @@ CUTE_AGENT_PORT (8790), CUTE_AGENT_EFFORT (low; "" to omit), CUTE_AGENT_MAX_TURN
 CUTE_AGENT_STEER (auto|inject|interrupt, default auto), CUTE_DESKTOP_WORKER (voice), CUTE_AGENT_IDLE_SECS (120: keep a finished
 session's process alive this long), CUTE_AGENT_RESUME_SECS (600: a /steer this soon after a stop or
 exit resumes the same conversation), CUTE_AGENT_WORKERS (3 parallel tasks at most),
-CUTE_AGENT_WORKDIR (this folder), CUTE_AGENT_LOGS (~/Library/Logs/Cute Touch/voice), CUTE_DESKTOP (path).
+CUTE_AGENT_WORKDIR (this folder), CUTE_AGENT_LOGS (~/Library/Logs/Cute Touch/voice), CUTE_DESKTOP (path),
+CUTE_AGENT_APP_PID (set by Cute Touch when it starts us: leave when that app is gone, or when nobody has
+used us for CUTE_AGENT_RESUME_SECS; without it we run until told to stop).
 Cute Touch ships this inside the app (Contents/Resources/agent) with cute-desktop in Contents/Helpers.
 Run: python3 -I cute-agent.py
 """
@@ -53,6 +55,7 @@ AFTER_WRAP = ('The user just said (after you {}): "{}". '
 # `see`: a screenshot tool (tagged with element numbers) returned as an image in one step.
 MCP_CONFIG = json.dumps({"mcpServers": {"cute": {"command": sys.executable,
                                                  "args": ["-I", os.path.join(HERE, "cute-see-mcp.py")]}}})
+APP_PID = int(os.environ.pop("CUTE_AGENT_APP_PID", "0"))   # pop: only for us, not for claude and what it starts
 # Keep the PATH the launcher and Bash tool need even under `python3 -I`.
 ENV = dict(os.environ, CLAUDE_CODE_DISABLE_AUTO_MEMORY="1")
 # Own cute-desktop worker: separate element-id state + cursor colour; focus is serialized system-wide.
@@ -67,6 +70,15 @@ NO_CLAUDE = ("Voice commands need Claude Code. Install it from claude.com/claude
 
 def now():
     return time.time()
+
+
+LEAVING = threading.Event()   # set once, when we start to quit: from then on no new claude, no new requests
+
+
+def app_gone():
+    """Has the app that started us quit or died? We are its child, and an orphan gets a new parent.
+    (Looking its pid up instead could find another process that was given the same number.)"""
+    return bool(APP_PID) and os.getppid() != APP_PID
 
 
 # ---------------------------------------------------------------- events (SSE fan-out)
@@ -238,6 +250,9 @@ class Agent:
         return args
 
     def _launch(self, args):
+        """Start a claude. Caller holds the lock, so shutdown() sees every process we start."""
+        if LEAVING.is_set():
+            raise RuntimeError("quitting")
         exe = shutil.which(args[0], path=ENV["PATH"])
         if not exe:
             raise RuntimeError(NO_CLAUDE)
@@ -607,12 +622,16 @@ class Agent:
             self.steer_heard_at = None
 
     def shutdown(self):
-        if self.spare and self.spare.poll() is None:
-            try: os.killpg(self.spare.pid, signal.SIGKILL)
-            except Exception: pass
         with self.lock:
+            if self.spare and self.spare.poll() is None:
+                try: os.killpg(self.spare.pid, signal.SIGKILL)
+                except Exception: pass
+            cut_short = self.busy
             if self.proc:
                 self._kill()
+        if cut_short:   # don't leave its drawings on the screen
+            try: subprocess.run([CUTE, "clear"], env=self.env, capture_output=True, timeout=2)
+            except Exception: pass
 
 
 # ---------------------------------------------------------------- workers
@@ -703,6 +722,48 @@ AGENT = WORKERS.agents[0]
 
 
 # ---------------------------------------------------------------- HTTP
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.gate = threading.RLock()
+        self.open = 0                   # requests being answered; the app's /events is one for a whole session
+        self.used = time.monotonic()    # stands still while the Mac sleeps, so waking up doesn't end a conversation
+
+    def enter(self):
+        """Take a request, unless we're leaving: it's dropped unread then, and the app sends it to the next runner."""
+        with self.gate:
+            if LEAVING.is_set() or app_gone():
+                return False
+            self.open += 1
+            return True
+
+    def leave(self):
+        with self.gate:
+            self.open -= 1
+            self.used = time.monotonic()
+
+    def service_actions(self):
+        """serve_forever calls this twice a second. We and the warm claude hold ~75 MB: give it back when the app
+        is gone, or when it's too late for a follow-up. The app starts a new runner when it needs one."""
+        if not APP_PID:
+            return
+        with self.gate:
+            if self.open or any(a.busy or a.proc for a in list(WORKERS.agents)):
+                self.used = time.monotonic()
+            if not app_gone() and time.monotonic() - self.used < RESUME_SECS + 1:   # + 1: we only look now and then
+                return
+            LEAVING.set()   # with the gate held: a request is either answered or never taken
+        self.quit()
+
+    def quit(self, *_):
+        LEAVING.set()
+        self.socket.close()   # first, so that a new runner can have the port at once
+        WORKERS.shutdown()
+        os._exit(0)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -727,13 +788,28 @@ class Handler(BaseHTTPRequestHandler):
             return None
 
     def do_GET(self):
+        self._answer(self._get)
+
+    def do_POST(self):
+        self._answer(self._post)
+
+    def _answer(self, how):
+        if not self.server.enter():
+            self.close_connection = True
+            return
+        try:
+            how()
+        finally:
+            self.server.leave()
+
+    def _get(self):
         if self.path == "/health":
             return self._json(200, WORKERS.health())
         if self.path == "/events":
             return self._sse()
         self._json(404, {"error": "not found"})
 
-    def do_POST(self):
+    def _post(self):
         body = self._body()
         if body is None:
             return self._json(400, {"error": "bad json"})
@@ -780,15 +856,10 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     os.makedirs(LOGDIR, exist_ok=True)
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    srv.daemon_threads = True
-
-    def bye(*_):
-        WORKERS.shutdown()
-        os._exit(0)
-    signal.signal(signal.SIGTERM, bye)
-    signal.signal(signal.SIGINT, bye)
-    signal.signal(signal.SIGHUP, bye)
+    srv = Server(("127.0.0.1", PORT), Handler)
+    signal.signal(signal.SIGTERM, srv.quit)
+    signal.signal(signal.SIGINT, srv.quit)
+    signal.signal(signal.SIGHUP, srv.quit)
     AGENT._refill_spare()
     print("cute-agent on http://127.0.0.1:%d (model %s, launcher %s)" % (PORT, MODEL, " ".join(CLAUDE)), flush=True)
     try:
