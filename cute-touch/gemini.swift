@@ -205,7 +205,7 @@ final class GeminiLive {
         ws = nil
         waiting = []; waitingAudio = []; waitingSize = 0
         lock.unlock()
-        task?.cancel(with: .goingAway, reason: nil)
+        task?.cancel()   // not cancel(with:): on a slow line that first sends all the audio still queued
         hands.stop()
         worker.stop()
         player?.stop()
