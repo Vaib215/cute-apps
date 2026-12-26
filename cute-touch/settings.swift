@@ -36,6 +36,16 @@ final class SettingsWindowController {
     }
 }
 
+private struct PinnedAppLabel: View {
+    @ObservedObject var app: AppIcon
+
+    var body: some View {
+        Image(nsImage: app.image).resizable().frame(width: 20, height: 20)
+            .onAppear { app.shown() }
+        Text(app.name)
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject var model: AppModel
     @State private var confirmReset = false
@@ -145,8 +155,7 @@ struct SettingsView: View {
             Section {
                 ForEach(model.pinnedApps, id: \.self) { path in
                     HStack(spacing: 10) {
-                        Image(nsImage: AppIcons.icon(path)).resizable().frame(width: 20, height: 20)
-                        Text(AppIcons.name(path))
+                        PinnedAppLabel(app: AppIcons.app(path))
                         Spacer()
                         Button {
                             model.pinnedApps.removeAll { $0 == path }
